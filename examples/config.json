@@ -4,18 +4,23 @@
   "base_url": "https://api.openai.com/v1",
   "api_key": "",
   "api_key_env": "OPENAI_API_KEY",
+  "providers": {},
   "theme": "codero",
   "layout": "sidebar",
   "banner": "auto",
   "permission": "confirm",
   "editor": "vi",
   "agent": {
-    "max_steps": 12,
+    "max_steps": 0,
     "temperature": 0.2,
-    "max_tokens": 4096,
-    "context_chars": 120000,
-    "tool_output_chars": 12000,
-    "command_timeout": 60
+    "max_tokens": 0,
+    "context_chars": 0,
+    "tool_output_chars": 0,
+    "command_timeout": 120,
+    "search_files": 2000,
+    "search_hits": 200,
+    "instructions_files": ["AGENTS.md", ".codero/AGENTS.md", "CODERO.md"],
+    "instructions_chars": 0
   },
   "ui": {
     "border": "rounded",
@@ -25,7 +30,11 @@
     "input_height": 3,
     "tool_pane": true,
     "status_bar": true,
-    "spinner": true
+    "spinner": true,
+    "chat_history_cap": 0
+  },
+  "safety": {
+    "block_destructive": true
   },
   "keybindings": {
     "quit": ["ctrl-c"],
@@ -48,7 +57,9 @@
     "focus_next": ["tab"],
     "focus_prev": ["shift-tab"],
     "clear_screen": ["ctrl-l"],
-    "interrupt": ["ctrl-c"]
+    "interrupt": ["ctrl-c"],
+    "providers": ["ctrl-o"],
+    "models": ["ctrl-m"]
   },
   "sessions_dir": "",
   "history_file": ""

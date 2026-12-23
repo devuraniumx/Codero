@@ -40,6 +40,8 @@ DEFAULT_KEYBINDINGS: dict[str, list[str]] = {
     "focus_prev": ["shift-tab"],
     "clear_screen": ["ctrl-l"],
     "interrupt": ["ctrl-c"],
+    "providers": ["ctrl-o"],
+    "models": ["ctrl-m"],
 }
 
 DEFAULTS: dict = {
@@ -48,18 +50,29 @@ DEFAULTS: dict = {
     "base_url": "https://api.openai.com/v1",
     "api_key": "",
     "api_key_env": "OPENAI_API_KEY",
+    # User-defined providers, managed from the TUI (/providers).
+    # Each entry: {type, label, base_url, api_key_env, api_key, models, default_model}
+    "providers": {},
     "theme": "codero",
     "layout": "sidebar",
     "banner": "auto",  # auto | big | small | tiny | off
     "permission": "confirm",  # yolo | confirm | strict
     "editor": os.environ.get("EDITOR", "vi"),
     "agent": {
-        "max_steps": 12,
+        # Codero is limit-free by default: 0 means "no limit".
+        # Set a positive number to cap again if you ever want to.
+        "max_steps": 0,            # 0 = unlimited agent loop
         "temperature": 0.2,
-        "max_tokens": 4096,
-        "context_chars": 120_000,
-        "tool_output_chars": 12_000,
-        "command_timeout": 60,
+        "max_tokens": 0,            # 0 = let the provider decide
+        "context_chars": 0,        # 0 = never trim history
+        "tool_output_chars": 0,    # 0 = return full tool output
+        "command_timeout": 120,   # seconds; 0 = no timeout
+        "search_files": 2000,      # files scanned by search_text
+        "search_hits": 200,        # max search_text matches
+        # Project instruction files, loaded in order into the system prompt.
+        # AGENTS.md is the primary one (opencode-style); edit it freely.
+        "instructions_files": ["AGENTS.md", ".codero/AGENTS.md", "CODERO.md"],
+        "instructions_chars": 0,   # 0 = load instruction files in full
     },
     "ui": {
         "border": "rounded",  # overridden by theme unless set here
@@ -70,7 +83,13 @@ DEFAULTS: dict = {
         "tool_pane": True,
         "status_bar": True,
         "spinner": True,
+        "chat_history_cap": 0,  # 0 = keep every chat entry in memory
         "ignore": [".git", "node_modules", "__pycache__", ".venv", "dist", "build"],
+    },
+    "safety": {
+        # Refuse destructive shell patterns (rm -rf /, mkfs, dd to /dev, …).
+        # Set false only if you really want zero guardrails.
+        "block_destructive": True,
     },
     "keybindings": DEFAULT_KEYBINDINGS,
     "sessions_dir": "",

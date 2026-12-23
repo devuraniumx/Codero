@@ -22,7 +22,10 @@ import time
 from pathlib import Path
 
 from . import __version__, banner as banner_mod
+from .agent import AGENTS_TEMPLATE, load_instruction_files
 from .config import history_file, save_user_patch, user_config_path
+from .providers import (create_provider, get_provider_def, provider_defs,
+                        provider_has_key)
 from .session import list_sessions, load_session, new_session_id, save_session
 from .themes import Theme, available_theme_names, load_theme
 from .tools import TOOLS, execute_tool
@@ -201,11 +204,14 @@ class App:
         self.click_zones: list[tuple[int, int, int, int, str]] = []
 
         # overlays
-        self.overlay: dict | None = None  # {"type": "help"|"palette", ...}
+        self.overlay: dict | None = None  # help|palette|providers|models|form
         self.confirm: ConfirmRequest | None = None
         self.help_scroll = 0
         self.palette_query = ""
         self.palette_index = 0
+        self.provider_index = 0
+        self.model_index = 0
+        self.form: dict | None = None  # active form overlay state
 
         agent.on_event = self.events.put
         self._refresh_files()
@@ -233,26 +239,21 @@ class App:
         self.sidebar_index = max(0, min(self.sidebar_index, len(self.files) - 1))
 
     def _refresh_banner(self) -> None:
+        self.chat = [e for e in self.chat if e["kind"] != "banner"]
         lines = banner_mod.get_banner(self.width, str(self.cfg.get("banner", "auto")))
         if lines:
             self.chat.insert(0, {"kind": "banner", "lines": lines})
-        else:
-            self.chat = [e for e in self.chat if e["kind"] != "banner"]
 
     def _is_configured(self) -> bool:
-        if type(self.provider).__name__ == "MockProvider":
-            return True
-        base = str(self.cfg.get("base_url", "")).lower()
-        if any(host in base for host in ("localhost", "127.0.0.1", "::1", "0.0.0.0")):
-            return True
-        return bool(self.cfg.resolved_api_key())
+        return provider_has_key(self.cfg, str(self.cfg.get("provider", "openai")))
 
     # ------------------------------------------------------------ chat
     def _append_chat(self, entry: dict) -> None:
         self.chat.append(entry)
-        if len(self.chat) > 400:  # bound memory in long sessions
+        cap = int(self.cfg.get_path("ui.chat_history_cap", 0) or 0)
+        if cap > 0 and len(self.chat) > cap:  # 0 = unlimited
             self.chat = [e for e in self.chat if e["kind"] == "banner"] + \
-                        [e for e in self.chat if e["kind"] != "banner"][-350:]
+                        [e for e in self.chat if e["kind"] != "banner"][-cap:]
         self.chat_scroll = 0
 
     def _finalize_streaming(self) -> None:
@@ -396,14 +397,26 @@ class App:
                 self._append_chat({"kind": "system", "text": f"layout: {arg}"})
             else:
                 self._cycle_layout()
-        elif cmd == "model":
+        elif cmd in ("providers", "connect"):
             if arg:
-                self.provider.model = arg
-                self.cfg["model"] = arg
-                save_user_patch({"model": arg})
-                self._append_chat({"kind": "system", "text": f"model: {arg}"})
+                self._activate_provider(arg)
             else:
-                self._append_chat({"kind": "system", "text": f"model: {self.provider.model} ({type(self.provider).__name__})"})
+                self.overlay = {"type": "providers"}
+                self.provider_index = 0
+        elif cmd == "provider":
+            if arg:
+                self._activate_provider(arg)
+            else:
+                self.overlay = {"type": "providers"}
+                self.provider_index = 0
+        elif cmd in ("models", "model"):
+            if cmd == "model" and arg:
+                self._set_model(arg)
+            else:
+                self.overlay = {"type": "models"}
+                self.model_index = 0
+        elif cmd == "add-provider":
+            self._open_provider_form()
         elif cmd == "permission":
             if arg in ("yolo", "confirm", "strict"):
                 self.cfg["permission"] = arg
@@ -429,12 +442,23 @@ class App:
             self._append_chat({"kind": "system",
                                "text": "tools: " + ", ".join(t.name for t in TOOLS)})
         elif cmd == "init":
-            target = self.root / "CODERO.md"
-            if target.is_file():
-                self._append_chat({"kind": "system", "text": "CODERO.md already exists"})
+            target = self.root / "AGENTS.md"
+            if target.is_file() and arg != "force":
+                self._append_chat({"kind": "system", "text": "AGENTS.md already exists (use /init force to overwrite, or /edit-agents to edit)"})
             else:
-                target.write_text(INIT_TEMPLATE)
-                self._append_chat({"kind": "system", "text": "created CODERO.md — fill it in to teach the agent your project"})
+                target.write_text(AGENTS_TEMPLATE, encoding="utf-8")
+                self.agent.refresh_system_prompt()
+                self._append_chat({"kind": "system", "text": "created AGENTS.md — fill it in to teach the agent your project (edit with /edit-agents)"})
+        elif cmd == "agents":
+            loaded = load_instruction_files(self.root, self.cfg)
+            self.agent.refresh_system_prompt()
+            if not loaded:
+                self._append_chat({"kind": "system", "text": "no instruction files found — /init creates an AGENTS.md template"})
+            else:
+                self._append_chat({"kind": "system", "text": "instruction files loaded into the system prompt:\n"
+                                   + "\n".join(f"  • {name} ({len(content)} chars)" for name, content in loaded)})
+        elif cmd in ("edit-agents", "edit-agent"):
+            self._edit_agents_file()
         elif cmd == "new":
             self.agent.history = self.agent.history[:1]
             self.agent.turns = 0
@@ -478,9 +502,9 @@ class App:
             self._append_chat({"kind": "error", "text": f"unknown command /{cmd} — try /help"})
 
     def _status_text(self) -> str:
-        key = self.cfg.resolved_api_key()
-        return (f"root: {self.root}\nprovider: {type(self.provider).__name__}  model: {getattr(self.provider, 'model', '?')}\n"
-                f"api key: {'set' if key else 'not set'}  permission: {self.cfg.get('permission')}\n"
+        pid = str(self.cfg.get("provider", "openai"))
+        return (f"root: {self.root}\nprovider: {pid} ({type(self.provider).__name__})  model: {getattr(self.provider, 'model', '?')}\n"
+                f"api key: {'set' if provider_has_key(self.cfg, pid) else 'not set'}  permission: {self.cfg.get('permission')}\n"
                 f"theme: {self.theme.name}  layout: {self.cfg.get('layout')}  banner: {self.cfg.get('banner')}\n"
                 f"turns: {self.agent.turns}  tokens: in={self.agent.total_usage['input']} out={self.agent.total_usage['output']}  session: {self.session_id}")
 
@@ -509,6 +533,152 @@ class App:
         self.show_sidebar = nxt == "sidebar"
         save_user_patch({"layout": nxt})
         self._append_chat({"kind": "system", "text": f"layout: {nxt}"})
+
+    # ------------------------------------------- providers & models (TUI)
+    def _activate_provider(self, provider_id: str) -> None:
+        pid = str(provider_id).lower()
+        defn = get_provider_def(self.cfg, pid)
+        if not defn:
+            self._append_chat({"kind": "error", "text": f"unknown provider {pid!r} — open /providers to add a custom one"})
+            return
+        model = defn.get("default_model") or getattr(self.provider, "model", "") or ""
+        self.cfg["provider"] = pid
+        if model:
+            self.cfg["model"] = model
+        try:
+            self.provider = create_provider(self.cfg)
+        except Exception as exc:
+            self._append_chat({"kind": "error", "text": f"could not create provider {pid}: {exc}"})
+            return
+        self.agent.provider = self.provider
+        save_user_patch({"provider": pid, **({"model": model} if model else {})})
+        state = "ready" if provider_has_key(self.cfg, pid) else "no API key yet — set it with /providers or an env var"
+        self._append_chat({"kind": "system", "text": f"provider: {defn.get('label', pid)} ({pid}) · model: {getattr(self.provider, 'model', model)} · {state}"})
+        self.dirty = True
+
+    def _set_model(self, model: str) -> None:
+        if not model:
+            return
+        self.provider.model = model
+        self.cfg["model"] = model
+        save_user_patch({"model": model})
+        self._append_chat({"kind": "system", "text": f"model: {model}"})
+        self.dirty = True
+
+    def _provider_items(self) -> list[dict]:
+        return list(provider_defs(self.cfg).values())
+
+    def _model_items(self) -> list[str]:
+        defn = get_provider_def(self.cfg, str(self.cfg.get("provider", "openai"))) or {}
+        models = list(defn.get("models") or [])
+        current = getattr(self.provider, "model", "")
+        if current and current not in models:
+            models.insert(0, current)
+        return models
+
+    def _open_provider_form(self) -> None:
+        self.form = {
+            "title": " Add custom provider ",
+            "fields": [
+                ("id", "id (lowercase, e.g. myapi)", ""),
+                ("label", "label", ""),
+                ("type", "type: openai | anthropic", "openai"),
+                ("base_url", "base URL", "https://"),
+                ("api_key_env", "api key env var", ""),
+                ("api_key", "api key (optional, stored locally)", ""),
+                ("default_model", "default model", ""),
+                ("models", "extra models (comma separated)", ""),
+            ],
+            "values": {"type": "openai"},
+            "index": 0,
+        }
+        self.overlay = {"type": "form"}
+        self.dirty = True
+
+    def _open_add_model_form(self) -> None:
+        self.form = {
+            "title": " Add model to current provider ",
+            "fields": [("model", "model name", "")],
+            "values": {},
+            "index": 0,
+        }
+        self.overlay = {"type": "form"}
+        self.dirty = True
+
+    def _save_form(self) -> None:
+        form = self.form or {}
+        values = {}
+        for key, _label, default in form.get("fields", []):
+            values[key] = str(form.get("values", {}).get(key, default)).strip()
+        self.form = None
+        self.overlay = None
+        if form.get("fields") and form["fields"][0][0] == "model":
+            self._set_model(values.get("model", ""))
+            pid = str(self.cfg.get("provider", ""))
+            defn = (self.cfg.get("providers") or {}).get(pid, {})
+            if values.get("model") and values["model"] not in (defn.get("models") or []):
+                defn = {**defn, "models": [*defn.get("models", []), values["model"]]}
+                self.cfg["providers"][pid] = defn
+                save_user_patch({"providers": self.cfg["providers"]})
+            return
+        pid = values.get("id", "").lower()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", pid or ""):
+            self._append_chat({"kind": "error", "text": "provider id must be lowercase letters, digits, '-' or '_' (e.g. myapi)"})
+            return
+        models = [m.strip() for m in values.get("models", "").split(",") if m.strip()]
+        if values.get("default_model") and values["default_model"] not in models:
+            models.insert(0, values["default_model"])
+        self.cfg.setdefault("providers", {})[pid] = {
+            "label": values.get("label") or pid,
+            "type": "anthropic" if values.get("type") == "anthropic" else "openai",
+            "base_url": values.get("base_url", ""),
+            "api_key_env": values.get("api_key_env", ""),
+            "api_key": values.get("api_key", ""),
+            "models": models,
+            "default_model": values.get("default_model", "") or (models[0] if models else ""),
+        }
+        save_user_patch({"providers": self.cfg["providers"]})
+        self._activate_provider(pid)
+
+    def _delete_provider(self, pid: str) -> None:
+        user_providers = self.cfg.get("providers") or {}
+        if pid not in user_providers:
+            self._append_chat({"kind": "system", "text": f"{pid} is a built-in preset — it cannot be deleted (shadow it instead by adding a provider with the same id)"})
+            return
+        del user_providers[pid]
+        self.cfg["providers"] = user_providers
+        save_user_patch({"providers": user_providers})
+        if str(self.cfg.get("provider")) == pid:
+            self._activate_provider("openai")
+        self._append_chat({"kind": "system", "text": f"deleted custom provider {pid}"})
+        self.dirty = True
+
+    def _edit_agents_file(self) -> None:
+        target = self.root / "AGENTS.md"
+        if not target.is_file():
+            target.write_text(AGENTS_TEMPLATE, encoding="utf-8")
+        editor = self.cfg.get("editor") or "vi"
+        if self._fd is not None:
+            # Leave raw mode + alt screen so the editor gets a real terminal.
+            try:
+                import termios
+                if self._old_termios is not None:
+                    termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old_termios)
+            except Exception:
+                pass
+            sys.stdout.write(MOUSE_OFF + PASTE_OFF + SHOW_CURSOR + ALT_OFF)
+            sys.stdout.flush()
+            try:
+                subprocess.run([editor, str(target)])
+            except OSError as exc:
+                print(f"codero: could not launch editor {editor!r}: {exc}")
+            self.prev_screen = None
+            self._enter()  # re-enter raw mode + alt screen
+        else:
+            subprocess.run([editor, str(target)])
+        self.agent.refresh_system_prompt()
+        self._append_chat({"kind": "system", "text": f"edited {target.name} — system prompt refreshed"})
+        self.dirty = True
 
     # --------------------------------------------------------- input keys
     def _insert_char(self, ch: str) -> None:
@@ -584,6 +754,15 @@ class App:
             return
         if self.overlay and self.overlay["type"] == "palette":
             self._handle_palette_key(name, ch)
+            return
+        if self.overlay and self.overlay["type"] == "providers":
+            self._handle_providers_key(name, ch)
+            return
+        if self.overlay and self.overlay["type"] == "models":
+            self._handle_models_key(name, ch)
+            return
+        if self.overlay and self.overlay["type"] == "form":
+            self._handle_form_key(name, ch)
             return
         if self.confirm:
             if ch in ("y", "Y"):
@@ -675,6 +854,16 @@ class App:
         if action == "help":
             self.overlay = {"type": "help"}
             self.help_scroll = 0
+            self.dirty = True
+            return
+        if action == "providers":
+            self.overlay = {"type": "providers"}
+            self.provider_index = 0
+            self.dirty = True
+            return
+        if action == "models":
+            self.overlay = {"type": "models"}
+            self.model_index = 0
             self.dirty = True
             return
         if action == "focus_next":
@@ -802,8 +991,82 @@ class App:
         self.dirty = True
 
     # ---------------------------------------------------------- palette
+    def _handle_providers_key(self, name: str, ch: str | None) -> None:
+        items = self._provider_items()
+        if name == "esc":
+            self.overlay = None
+        elif name == "down":
+            self.provider_index = min(len(items) - 1, self.provider_index + 1) if items else 0
+        elif name == "up":
+            self.provider_index = max(0, self.provider_index - 1)
+        elif name == "enter" and items:
+            self.overlay = None
+            self._activate_provider(items[self.provider_index]["id"])
+        elif ch == "a":
+            self._open_provider_form()
+        elif ch == "d" and items:
+            self._delete_provider(items[self.provider_index]["id"])
+        self.dirty = True
+
+    def _handle_models_key(self, name: str, ch: str | None) -> None:
+        items = self._model_items()
+        if name == "esc":
+            self.overlay = None
+        elif name == "down":
+            self.model_index = min(len(items) - 1, self.model_index + 1) if items else 0
+        elif name == "up":
+            self.model_index = max(0, self.model_index - 1)
+        elif name == "enter" and items:
+            self.overlay = None
+            self._set_model(items[self.model_index])
+        elif ch == "a":
+            self._open_add_model_form()
+        self.dirty = True
+
+    def _handle_form_key(self, name: str, ch: str | None) -> None:
+        form = self.form
+        if not form or not form["fields"]:
+            self.overlay, self.form = None, None
+            self.dirty = True
+            return
+        fields = form["fields"]
+        current_key = fields[form["index"]][0]
+        if name == "esc":
+            self.overlay, self.form = None, None
+            self.dirty = True
+            return
+        if name == "enter" or name == "tab" or name == "down":
+            if form["index"] < len(fields) - 1:
+                form["index"] += 1
+            elif name == "enter":
+                self._save_form()
+            self.dirty = True
+            return
+        if name == "up":
+            form["index"] = max(0, form["index"] - 1)
+            self.dirty = True
+            return
+        if name == "backspace":
+            value = str(form["values"].get(current_key, fields[form["index"]][2]))
+            form["values"][current_key] = value[:-1]
+            self.dirty = True
+            return
+        if current_key == "type" and (name in ("left", "right") or ch == " "):
+            form["values"]["type"] = "anthropic" if form["values"].get("type", "openai") == "openai" else "openai"
+            self.dirty = True
+            return
+        if ch and len(ch) == 1:
+            value = str(form["values"].get(current_key, fields[form["index"]][2]))
+            form["values"][current_key] = value + ch
+            self.dirty = True
+
     def _palette_items(self) -> list[tuple[str, object]]:
         return [
+            ("Connect / switch provider", lambda: setattr(self, "overlay", {"type": "providers"})),
+            ("Switch model", lambda: setattr(self, "overlay", {"type": "models"})),
+            ("Add custom provider", self._open_provider_form),
+            ("Edit AGENTS.md", self._edit_agents_file),
+            ("View AGENTS.md", lambda: self._run_slash("/agents")),
             ("Cycle theme", self._cycle_theme),
             ("Cycle layout", self._cycle_layout),
             ("Toggle sidebar", lambda: setattr(self, "show_sidebar", not self.show_sidebar)),
@@ -1194,6 +1457,51 @@ class App:
                 f"  {'▸ ' if i == self.palette_index else '  '}{label}" for i, (label, _) in enumerate(items[:12])
             ] or ["  (no matches)"]
             self._overlay_box(screen, " Command palette ", body, min(48, self.width - 4))
+        elif self.overlay["type"] == "providers":
+            self._paint_providers(screen)
+        elif self.overlay["type"] == "models":
+            self._paint_models(screen)
+        elif self.overlay["type"] == "form":
+            self._paint_form(screen)
+
+    def _paint_providers(self, screen: list[str]) -> None:
+        items = self._provider_items()
+        active = str(self.cfg.get("provider", ""))
+        body = []
+        for i, defn in enumerate(items[:16]):
+            marker = "▸ " if i == self.provider_index else "  "
+            active_mark = " *active*" if defn["id"] == active else ""
+            key_mark = self.theme.paint("●", "success") if provider_has_key(self.cfg, defn["id"]) else self.theme.paint("○", "warning")
+            custom = " (custom)" if defn["id"] in (self.cfg.get("providers") or {}) else ""
+            body.append(f"  {marker}{key_mark} {defn.get('label', defn['id'])}{custom}{active_mark}")
+            body.append(f"      {defn.get('base_url') or '(no URL)'}  ·  {defn.get('type', 'openai')}")
+        body += ["", "  Enter: connect   a: add custom provider   d: delete custom   Esc: close",
+                 "  ● = key set / local    ○ = no key yet (add one with 'a' or an env var)"]
+        self._overlay_box(screen, " Providers — connect / switch (no CLI needed) ", body,
+                          min(72, self.width - 4))
+
+    def _paint_models(self, screen: list[str]) -> None:
+        items = self._model_items()
+        pid = str(self.cfg.get("provider", ""))
+        body = []
+        for i, model in enumerate(items[:16]):
+            marker = "▸ " if i == self.model_index else "  "
+            current = " *current*" if model == getattr(self.provider, "model", "") else ""
+            body.append(f"  {marker}{model}{current}")
+        body += ["", "  Enter: use model   a: add model   Esc: close",
+                 f"  provider: {pid} — or type /model <name> for any model"]
+        self._overlay_box(screen, " Models ", body, min(64, self.width - 4))
+
+    def _paint_form(self, screen: list[str]) -> None:
+        form = self.form or {}
+        body = []
+        for i, (key, label, default) in enumerate(form.get("fields", [])):
+            value = str(form.get("values", {}).get(key, default))
+            marker = "▸ " if i == form.get("index", 0) else "  "
+            body.append(f"  {marker}{label}: {value if value else '(empty)'}")
+        body += ["", "  Tab/Enter: next field · Enter on last: save · Esc: cancel",
+                 "  (type field: ←/→ or space toggles openai / anthropic)"]
+        self._overlay_box(screen, form.get("title", " Form "), body, min(68, self.width - 4))
 
     def _paint_confirm(self, screen: list[str]) -> None:
         if not self.confirm:
@@ -1225,6 +1533,8 @@ class App:
             f"    {keys('scroll_up'):24} scroll chat",
             f"    {keys('palette'):24} command palette",
             f"    {keys('cycle_theme'):24} next theme",
+            f"    {keys('providers'):24} provider manager",
+            f"    {keys('models'):24} model picker",
             f"    {keys('help'):24} this help",
             f"    {keys('quit'):24} interrupt / quit",
             "",
@@ -1235,9 +1545,13 @@ class App:
             "    tap [theme] / [help] / [clear] in the header",
             "",
             "  Slash commands",
-            "    /theme  /layout  /model  /permission  /banner",
+            "    /providers  /models  /model <name>  /add-provider",
+            "    /theme  /layout  /permission  /banner",
+            "    /agents  /edit-agents  /init  /diff  /undo",
             "    /new  /save  /load <id>  /history  /status",
-            "    /diff  /undo  /init  /files  /tools  /config  /help  /quit",
+            "    /files  /tools  /config  /help  /quit",
+            "  Providers live in the TUI: Ctrl+O connects, Ctrl+M picks a model.",
+            "  AGENTS.md is the project's instruction file — customize it freely.",
             "",
             "  All of the above is remappable in ~/.config/codero/config.json",
         ]

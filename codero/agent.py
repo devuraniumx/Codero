@@ -29,17 +29,33 @@ Rules:
 Project context:
 {context}"""
 
-INIT_TEMPLATE = """# CODERO.md — project instructions for the Codero agent
+AGENTS_TEMPLATE = """# AGENTS.md — instructions for the Codero AI coding agent
 
-## Project
-<!-- What this project is, how to build/run/test it. -->
+Codero reads this file on every run. Customize it freely: anything here
+shapes how the agent works in this project.
+
+## Project overview
+<!-- What this project is, what it does, who it is for. -->
+
+## Build, run and test
+<!-- Exact commands. The agent runs these after making changes.
+     e.g. build: `make build`   test: `python3 -m unittest discover -s tests` -->
+
+## Architecture
+<!-- Key directories, entry points, patterns used in the codebase. -->
 
 ## Conventions
-<!-- Coding style, naming, things to avoid. -->
+<!-- Coding style, naming, error handling, things to always / never do. -->
+
+## Do not
+<!-- Forbidden actions, e.g. "never edit vendor/", "no new dependencies". -->
 
 ## Notes
 <!-- Anything the agent should always remember. -->
 """
+
+# Backwards-compatible alias.
+INIT_TEMPLATE = AGENTS_TEMPLATE
 
 
 def _git_context(root: Path) -> str:
@@ -58,12 +74,42 @@ def _git_context(root: Path) -> str:
     return "\n".join(lines)
 
 
-def build_context(root: Path) -> str:
+def load_instruction_files(root: Path, cfg=None) -> list[tuple[str, str]]:
+    """Load project instruction files (AGENTS.md first by default).
+
+    The file list and per-file cap are customizable in config:
+    ``agent.instructions_files`` and ``agent.instructions_chars``
+    (0 = load each file in full).
+    """
+    names = ["AGENTS.md", ".codero/AGENTS.md", "CODERO.md"]
+    cap = 0
+    if cfg is not None:
+        configured = cfg.get_path("agent.instructions_files", None)
+        if isinstance(configured, list) and configured:
+            names = [str(name) for name in configured]
+        try:
+            cap = int(cfg.get_path("agent.instructions_chars", 0) or 0)
+        except (TypeError, ValueError):
+            cap = 0
+    loaded: list[tuple[str, str]] = []
+    for name in names:
+        try:
+            path = Path(root) / name
+            if path.is_file():
+                content = path.read_text(encoding="utf-8", errors="replace").strip()
+                if content:
+                    loaded.append((name, content[:cap] if cap > 0 else content))
+        except OSError:
+            continue
+    return loaded
+
+
+def build_context(root: Path, cfg=None) -> str:
     parts = [f"working directory: {root}"]
     git = _git_context(root)
     if git:
         parts.append(git)
-    files = list_project_files(root, max_files=60, max_depth=2)
+    files = list_project_files(root, max_files=120, max_depth=3)
     if files:
         names = []
         for path in files:
@@ -71,10 +117,9 @@ def build_context(root: Path) -> str:
                 names.append(str(path.relative_to(root)) + ("/" if path.is_dir() else ""))
             except ValueError:
                 pass
-        parts.append("top-level tree:\n" + "\n".join(names[:60]))
-    instructions = root / "CODERO.md"
-    if instructions.is_file():
-        parts.append("CODERO.md:\n" + instructions.read_text(encoding="utf-8", errors="replace")[:4000])
+        parts.append("project tree (first 120 entries):\n" + "\n".join(names[:120]))
+    for name, content in load_instruction_files(root, cfg):
+        parts.append(f"instructions ({name}):\n{content}")
     return "\n\n".join(parts)
 
 
@@ -86,12 +131,15 @@ class Agent:
         self.confirm_fn = confirm_fn
         self.on_event = on_event
         self.history: list[dict] = [
-            {"role": "system", "content": SYSTEM_TEMPLATE.format(context=build_context(self.root))},
+            {"role": "system", "content": SYSTEM_TEMPLATE.format(context=build_context(self.root, cfg))},
         ]
         self.tool_ctx = ToolContext(
             root=self.root,
-            max_output_chars=int(cfg.get_path("agent.tool_output_chars", 12_000)),
-            command_timeout=int(cfg.get_path("agent.command_timeout", 60)),
+            max_output_chars=int(cfg.get_path("agent.tool_output_chars", 0) or 0),
+            command_timeout=int(cfg.get_path("agent.command_timeout", 0) or 0),
+            search_files=int(cfg.get_path("agent.search_files", 2000) or 2000),
+            search_hits=int(cfg.get_path("agent.search_hits", 200) or 200),
+            block_destructive=bool(cfg.get_path("safety.block_destructive", True)),
         )
         self.interrupt = threading.Event()
         self.total_usage: dict[str, int] = {"input": 0, "output": 0}
@@ -105,9 +153,20 @@ class Agent:
     def reset_interrupt(self) -> None:
         self.interrupt.clear()
 
+    def refresh_system_prompt(self) -> None:
+        """Rebuild the system prompt (e.g. after editing AGENTS.md)."""
+        if self.history and self.history[0]["role"] == "system":
+            self.history[0]["content"] = SYSTEM_TEMPLATE.format(
+                context=build_context(self.root, self.cfg))
+
     def trim_history(self) -> None:
-        """Drop oldest user turns (never orphaning a tool result) if over budget."""
-        limit = int(self.cfg.get_path("agent.context_chars", 120_000))
+        """Drop oldest user turns (never orphaning a tool result) if over budget.
+
+        A limit of 0 (the default) means unlimited: history is never trimmed.
+        """
+        limit = int(self.cfg.get_path("agent.context_chars", 0) or 0)
+        if limit <= 0:
+            return
         while len(self.history) > 3 and sum(len(str(m.get("content", ""))) for m in self.history) > limit:
             # Find the next user message after the system prompt.
             drop = next((i for i in range(1, len(self.history)) if self.history[i]["role"] == "user"), None)
@@ -144,8 +203,9 @@ class Agent:
         self.turns += 1
         self.history.append({"role": "user", "content": user_text})
         self.emit({"type": "turn_start", "text": user_text})
-        max_steps = int(self.cfg.get_path("agent.max_steps", 12))
-        for _step in range(max_steps):
+        max_steps = int(self.cfg.get_path("agent.max_steps", 0) or 0)
+        steps = range(max_steps) if max_steps > 0 else iter(int, 1)  # 0 = unlimited
+        for _step in steps:
             if self.interrupt.is_set():
                 self.emit({"type": "error", "text": "Interrupted by user."})
                 return
@@ -195,8 +255,10 @@ class Agent:
                                "arguments": call.arguments, "result": result})
                 self.history.append({
                     "role": "tool", "tool_call_id": call.id,
-                    "content": truncate(result, 20_000),
+                    "content": self.tool_ctx.cap(result),
                 })
+        # Only reachable when max_steps > 0 (unlimited loops run until the
+        # model answers or the user interrupts).
         self.emit({"type": "error",
                    "text": f"reached max_steps ({max_steps}) without a final answer."})
         self.emit({"type": "turn_done"})

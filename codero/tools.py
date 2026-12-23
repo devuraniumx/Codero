@@ -36,10 +36,15 @@ READ_TOOLS = {"read_file", "list_dir", "search_text", "git_status", "git_diff"}
 class ToolContext:
     root: Path
     undo_stack: list[dict] = field(default_factory=list)
-    max_output_chars: int = 12_000
-    command_timeout: int = 60
+    max_output_chars: int = 0  # 0 = no cap
+    command_timeout: int = 0  # 0 = no timeout
+    search_files: int = 2000
+    search_hits: int = 200
+    block_destructive: bool = True
 
     def cap(self, text: str) -> str:
+        if self.max_output_chars <= 0:
+            return text
         return truncate(text, self.max_output_chars)
 
 
@@ -126,7 +131,7 @@ def _search_text(ctx: ToolContext, args: dict) -> str:
     hits: list[str] = []
     scanned = 0
     for path in sorted(base.rglob("*")) if base.is_dir() else [base]:
-        if scanned >= 300 or len(hits) >= 50:
+        if scanned >= ctx.search_files or len(hits) >= ctx.search_hits:
             break
         if path.is_dir() or is_ignored(path.name) or path.suffix.lower() not in TEXT_EXTENSIONS:
             continue
@@ -134,22 +139,25 @@ def _search_text(ctx: ToolContext, args: dict) -> str:
         try:
             for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
                 if pattern.search(line):
-                    hits.append(f"{relative(ctx.root, path)}:{lineno}: {line.strip()[:160]}")
-                    if len(hits) >= 50:
+                    hits.append(f"{relative(ctx.root, path)}:{lineno}: {line.strip()[:500]}")
+                    if len(hits) >= ctx.search_hits:
                         break
         except OSError:
             continue
     if not hits:
         return f"no matches for {query!r} (scanned {scanned} files)"
-    return ctx.cap("\n".join(hits) + (f"\n… (50-match cap, {scanned} files scanned)" if len(hits) >= 50 else ""))
+    suffix = f"\n… ({ctx.search_hits}-match cap, {scanned} files scanned)" if len(hits) >= ctx.search_hits else ""
+    return ctx.cap("\n".join(hits) + suffix)
 
 
 def _run_command(ctx: ToolContext, args: dict) -> str:
     command = args["command"]
-    for pattern in BLOCKED_PATTERNS:
-        if re.search(pattern, command, re.IGNORECASE):
-            return f"error: command refused by safety filter: {command!r}"
-    timeout = min(int(args.get("timeout", ctx.command_timeout) or ctx.command_timeout), 300)
+    if ctx.block_destructive:
+        for pattern in BLOCKED_PATTERNS:
+            if re.search(pattern, command, re.IGNORECASE):
+                return f"error: command refused by safety filter: {command!r}"
+    timeout = args.get("timeout", ctx.command_timeout)
+    timeout = None if timeout in (None, 0, "") else min(int(timeout), 3600)
     try:
         proc = subprocess.run(
             command, shell=True, cwd=str(ctx.root),

@@ -27,35 +27,96 @@ touch-friendly, and customisable at Linux level.**
 - **Any model:** OpenAI-compatible APIs (with streaming), Anthropic, local
   Ollama / LM Studio — or the key-free `--demo` mock provider.
 
-## Quick start
+## Install tutorial
+
+### Option 1 — one command (Linux & Termux)
 
 ```sh
 git clone https://github.com/devuraniumx/Codero.git
 cd Codero
-./codero.sh --demo            # no API key needed — tour the TUI
-
-export CODERO_API_KEY=sk-...
-./codero.sh                    # interactive TUI
-
-./codero.sh -p "add tests for the parser"   # one-shot, print mode
+./install.sh
 ```
 
-Install properly (adds a `codero` command to `~/.local/bin`):
+The installer puts **both `codero` and `Codero`** on your PATH
+(`~/.local/bin`), then verifies with `codero --version`. If it warns that
+`~/.local/bin` is not on your PATH, add this line to `~/.bashrc` /
+`~/.zshrc` / `~/.profile`, open a **new** terminal, and `codero` will
+work from *any* directory:
 
 ```sh
-./install.sh
-# or, on Termux: pkg install python git, then ./install.sh
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-## Providers
+### Option 2 — pip
 
-| Provider | Command | Key |
-|---|---|---|
-| OpenAI / any OpenAI-compatible | `codero --model gpt-4o-mini` | `CODERO_API_KEY` or `OPENAI_API_KEY` |
-| Anthropic | `codero --provider anthropic --model claude-sonnet-4-5` | `ANTHROPIC_API_KEY` |
-| Ollama (local) | `codero --provider ollama --model qwen2.5-coder:7b` | none |
-| LM Studio / vLLM | `codero --base-url http://localhost:1234/v1` | none |
-| Demo (mock) | `codero --demo` | none |
+```sh
+pip install --user .          # or: pipx install .
+# ensure ~/.local/bin is on PATH, then:
+codero --version
+```
+
+### Option 3 — no install, run from the clone
+
+```sh
+./codero.sh --demo
+python3 -m codero --demo      # same thing, from the repo root
+```
+
+### First run
+
+```sh
+codero --demo                 # no API key needed — tour the TUI
+codero                        # interactive TUI; connect a provider inside
+codero -p "add tests for the parser"   # one-shot, print mode
+```
+
+## Providers — managed inside the TUI (opencode-style)
+
+No external commands, no config-file editing. Inside Codero:
+
+- **`Ctrl+O` / `/providers`** — provider manager: 15 built-in presets
+  (OpenAI, Anthropic, Ollama, Groq, DeepSeek, Gemini, Mistral, xAI,
+  OpenRouter, Together, Fireworks, Perplexity, Cerebras, LM Studio,
+  demo). `Enter` connects, `a` adds a **custom provider** (id, label,
+  OpenAI- or Anthropic-compatible type, base URL, key env var or stored
+  key, models), `d` deletes a custom one.
+- **`Ctrl+M` / `/models`** — model picker for the active provider
+  (`a` adds a model; any model name also works via `/model <name>`).
+
+Providers persist to `~/.config/codero/config.json` automatically.
+Custom providers accept any OpenAI-compatible or Anthropic endpoint —
+local servers, private gateways, whatever you point them at.
+
+| Provider | Env var for the key |
+|---|---|
+| OpenAI | `OPENAI_API_KEY` / `CODERO_API_KEY` |
+| Anthropic | `ANTHROPIC_API_KEY` |
+| Ollama / LM Studio (local) | none |
+| Groq, DeepSeek, Mistral, Gemini, xAI, … | `<NAME>_API_KEY` (set it in `/providers`) |
+| Demo (mock) | none — `codero --demo` |
+
+## AGENTS.md — your project's brain
+
+Codero loads **instruction files** into the system prompt on every run.
+`AGENTS.md` (project root) is the primary one — customize it freely:
+
+```sh
+codero          # then: /init      creates a template AGENTS.md
+                #        /edit-agents  opens it in $EDITOR from the TUI
+                #        /agents     shows what was loaded
+```
+
+The default load list is `AGENTS.md`, `.codero/AGENTS.md`, `CODERO.md`
+(legacy) — fully configurable via `agent.instructions_files`. Put build
+commands, conventions, and "do not" rules there; the agent follows them.
+
+## No limits
+
+Codero ships with **unlimited** agent steps, context history, tool
+output, and chat entries by default (`0` in config = unlimited). The
+only guardrail is an opt-out destructive-command filter
+(`safety.block_destructive: true`). Caps exist in config if you ever
+want them — the agent itself never stops early.
 
 ## The TUI
 
@@ -78,17 +139,27 @@ Install properly (adds a `codero` command to `~/.local/bin`):
 
 `~/.config/codero/config.json` (create with `codero --init-config`),
 overridden by `.codero/config.json` in a project, then by `CODERO_*`
-environment variables, then by CLI flags. See
+environment variables, then by CLI flags. Providers are edited from the
+TUI (`/providers`); everything else is JSON. See
 [`examples/config.json`](examples/config.json).
 
 ```jsonc
 {
-  "provider": "openai",
-  "model": "gpt-4o-mini",
+  "provider": "openai",     // active provider id (managed via /providers)
+  "providers": {            // custom providers added from the TUI
+    "myapi": { "type": "openai", "base_url": "https://api.example.com/v1",
+               "api_key_env": "MYAPI_KEY", "models": ["m1"], "default_model": "m1" }
+  },
   "theme": "dracula",
   "layout": "sidebar",
   "banner": "auto",          // auto | big | small | tiny | off
   "permission": "confirm",   // yolo | confirm | strict
+  "agent": {
+    "max_steps": 0,          // 0 = unlimited
+    "context_chars": 0,     // 0 = never trim history
+    "tool_output_chars": 0, // 0 = full tool output
+    "instructions_files": ["AGENTS.md", ".codero/AGENTS.md", "CODERO.md"]
+  },
   "ui": { "border": "rounded", "mouse": true, "sidebar_width": 28 },
   "keybindings": { "quit": ["ctrl-c"], "submit": ["enter"] }
 }
@@ -107,8 +178,8 @@ to `~/.config/codero/themes/sunset.json` and `/theme sunset`.
 
 ## Project instructions
 
-Drop a `CODERO.md` in your project (`/init` creates a template) — the
-agent reads it on every run.
+See [AGENTS.md](#agentsmd--your-projects-brain) above. `AGENTS.md` is
+loaded on every run; edit it with `/edit-agents` right from the TUI.
 
 ## Development
 
