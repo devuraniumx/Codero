@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codero"
+version = "0.1.0"
+description = "A lightweight, touch-friendly terminal AI coding agent. Zero dependencies."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Codero contributors" }]
+keywords = ["ai", "coding-agent", "tui", "terminal", "cli"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development",
+]
+
+# Deliberately no runtime dependencies: Codero is stdlib-only so it runs
+# on Termux, bare Linux and tiny machines with nothing to install.
+dependencies = []
+
+[project.scripts]
+codero = "codero.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["codero*"]

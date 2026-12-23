@@ -1,0 +1,36 @@
+{
+  "name": "sunset",
+  "palette": {
+    "fg": "#fff1e6",
+    "dim": "#c99b7a",
+    "primary": "#ff8c42",
+    "secondary": "#ffb703",
+    "accent": "#fb5607",
+    "border": "#9d4edd",
+    "user": "#ffb703",
+    "assistant": "#ff8c42",
+    "tool": "#fb5607",
+    "success": "#80b918",
+    "error": "#e63946",
+    "warning": "#ffb703",
+    "info": "#ffd60a",
+    "selected_bg": "#4a2c14",
+    "banner": "#ff8c42",
+    "header": "#ffb703"
+  },
+  "border": "heavy",
+  "spinner": ["◐", "◓", "◑", "◒"],
+  "symbols": {
+    "prompt": "»",
+    "user": "●",
+    "assistant": "◆",
+    "tool": "⚒",
+    "ok": "✓",
+    "err": "✗",
+    "warn": "⚠",
+    "dir": "▸",
+    "file": "·",
+    "dot": "•",
+    "cursor": "▋"
+  }
+}
