@@ -47,7 +47,7 @@ if [ "$INSTALLED" -eq 1 ] && command -v codero >/dev/null 2>&1; then
     ln -sf "$(command -v codero)" "$BIN_DIR/Codero" 2>/dev/null || true
 elif [ "$INSTALLED" -eq 1 ]; then
     # pip --user installed it, but ~/.local/bin is not on PATH yet.
-    echo "Installed, but $BIN_DIR is not on your PATH yet (see below)."
+    echo "Installed, but $BIN_DIR is not on your PATH yet — adding it for you below."
     ln -sf "$BIN_DIR/codero" "$BIN_DIR/Codero" 2>/dev/null || true
 else
     # No pip: run from the clone via PYTHONPATH shims.
@@ -58,16 +58,41 @@ else
     echo "Launcher installed (PYTHONPATH shim) in $BIN_DIR."
 fi
 
-# PATH check — this is what makes `codero` / `Codero` work everywhere.
+# PATH fix — this is what makes `codero` / `Codero` work everywhere.
+# If ~/.local/bin is missing from PATH, add it to the shell profiles
+# (idempotently) instead of just warning, and use it for this script too.
+PATH_LINE='export PATH="$HOME/.local/bin:$PATH"'
 case ":$PATH:" in
-    *":$BIN_DIR:"*) ;;
+    *":$BIN_DIR:"*)
+        # Already on PATH for this shell — nothing to do.
+        ;;
     *)
-        echo
-        echo "⚠️  $BIN_DIR is not in your PATH. Add this to your shell profile"
-        echo "    (~/.bashrc, ~/.zshrc or ~/.profile) and open a new terminal:"
-        echo
-        echo "        export PATH=\"\$HOME/.local/bin:\$PATH\""
-        echo
+        ADDED=""
+        for PROFILE in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.zshrc"; do
+            # Only touch profiles that exist (or ~/.bashrc, which Termux
+            # and bash use by default even if it does not exist yet).
+            if [ -f "$PROFILE" ] || [ "$PROFILE" = "$HOME/.bashrc" ]; then
+                if ! grep -qF '.local/bin' "$PROFILE" 2>/dev/null; then
+                    printf '\n# Codero\n%s\n' "$PATH_LINE" >> "$PROFILE"
+                    ADDED="$ADDED $PROFILE"
+                fi
+            fi
+        done
+        if [ -n "$ADDED" ]; then
+            echo
+            echo "✓ Added $BIN_DIR to PATH in:$ADDED"
+            echo "  Open a new terminal (or run: source ~/.bashrc) and"
+            echo "  'codero' / 'Codero' will work from any directory."
+        else
+            echo
+            echo "⚠️  $BIN_DIR is not in your PATH. Add this to ~/.bashrc"
+            echo "    and open a new terminal:"
+            echo
+            echo "        $PATH_LINE"
+            echo
+        fi
+        PATH="$BIN_DIR:$PATH"
+        export PATH
         ;;
 esac
 

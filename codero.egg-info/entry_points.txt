@@ -1,0 +1,2 @@
+[console_scripts]
+codero = codero.cli:main
