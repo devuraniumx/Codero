@@ -39,6 +39,21 @@ def load_session(cfg, session_id: str) -> dict:
     raise FileNotFoundError(f"no session matching {session_id!r}")
 
 
+def delete_session(cfg, session_id: str) -> bool:
+    """Delete a saved session (by exact id or unique prefix)."""
+    directory = _sessions_dir(cfg)
+    candidates = [directory / f"{session_id}.json"]
+    candidates += sorted(directory.glob(f"{session_id}*.json"))
+    for path in candidates:
+        if path.is_file():
+            try:
+                path.unlink()
+                return True
+            except OSError:
+                return False
+    return False
+
+
 def list_sessions(cfg) -> list[dict]:
     directory = _sessions_dir(cfg)
     if not directory.is_dir():

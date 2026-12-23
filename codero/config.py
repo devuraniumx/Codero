@@ -37,11 +37,12 @@ DEFAULT_KEYBINDINGS: dict[str, list[str]] = {
     "palette": ["ctrl-p"],
     "help": ["f1", "?"],
     "focus_next": ["tab"],
-    "focus_prev": ["shift-tab"],
+    "focus_prev": [],
     "clear_screen": ["ctrl-l"],
     "interrupt": ["ctrl-c"],
     "providers": ["ctrl-o"],
     "models": ["ctrl-m"],
+    "cycle_agent": ["shift-tab"],
 }
 
 DEFAULTS: dict = {
@@ -54,7 +55,7 @@ DEFAULTS: dict = {
     # Each entry: {type, label, base_url, api_key_env, api_key, models, default_model}
     "providers": {},
     "theme": "codero",
-    "layout": "sidebar",
+    "layout": "chat",
     "banner": "auto",  # auto | big | small | tiny | off
     "permission": "confirm",  # yolo | confirm | strict
     "editor": os.environ.get("EDITOR", "vi"),
@@ -80,7 +81,7 @@ DEFAULTS: dict = {
         "auto_mobile": True,
         "sidebar_width": 28,
         "input_height": 3,
-        "tool_pane": True,
+        "tool_pane": False,
         "status_bar": True,
         "spinner": True,
         "chat_history_cap": 0,  # 0 = keep every chat entry in memory

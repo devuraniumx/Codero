@@ -26,7 +26,7 @@ from .agent import AGENTS_TEMPLATE, load_instruction_files
 from .config import history_file, save_user_patch, user_config_path
 from .providers import (create_provider, get_provider_def, provider_defs,
                         provider_has_key)
-from .session import list_sessions, load_session, new_session_id, save_session
+from .session import (delete_session, list_sessions, load_session, new_session_id, save_session)
 from .themes import Theme, available_theme_names, load_theme
 from .tools import TOOLS, execute_tool
 from .utils import display_width, is_ignored, list_project_files, relative, safe_join, truncate, wrap_text
@@ -154,6 +154,13 @@ class ConfirmRequest:
 
 # ------------------------------------------------------------------- app
 class App:
+    """Screen-based TUI: home, chat, providers, models, settings,
+    themes, sessions and help are separate pages. Form and palette
+    are modal overlays; the chat page is the only one with panes."""
+
+    SCREENS = ("home", "chat", "providers", "models", "settings",
+               "themes", "sessions", "help")
+
     def __init__(self, root: Path, cfg, provider, agent):
         self.root = Path(root)
         self.cfg = cfg
@@ -172,6 +179,14 @@ class App:
         self._old_termios = None
         self._fd = sys.stdin.fileno() if sys.stdin.isatty() else None
 
+        # navigation
+        self.screen = "home"
+        self.prev_screen_name = "home"
+        self.home_zones: list[tuple[int, int, int, int, str]] = []
+        self.settings_index = 0
+        self.theme_index = 0
+        self.session_index = 0
+
         # chat state
         self.chat: list[dict] = []
         self.chat_scroll = 0
@@ -184,15 +199,16 @@ class App:
         # input state
         self.input_text = ""
         self.input_cursor = 0
+        self.input_placeholder = "Ask anything…"
         self.input_history: list[str] = []
         self._hist_index: int | None = None
         self._hist_draft = ""
         self._load_history()
 
-        # panes
+        # chat panes
         self.focus = "input"
-        self.show_sidebar = str(cfg.get("layout", "sidebar")) == "sidebar"
-        self.show_tool_pane = bool(cfg.get_path("ui.tool_pane", True))
+        self.show_sidebar = str(cfg.get("layout", "chat")) == "sidebar"
+        self.show_tool_pane = bool(cfg.get_path("ui.tool_pane", False))
         self.files: list[Path] = []
         self.sidebar_index = 0
         self.sidebar_scroll = 0
@@ -204,18 +220,17 @@ class App:
         self.click_zones: list[tuple[int, int, int, int, str]] = []
 
         # overlays
-        self.overlay: dict | None = None  # help|palette|providers|models|form
+        self.overlay: dict | None = None  # {"type": "palette"|"form"}
         self.confirm: ConfirmRequest | None = None
         self.help_scroll = 0
         self.palette_query = ""
         self.palette_index = 0
         self.provider_index = 0
         self.model_index = 0
-        self.form: dict | None = None  # active form overlay state
+        self.form: dict | None = None
 
         agent.on_event = self.events.put
         self._refresh_files()
-        self._refresh_banner()
 
     # ------------------------------------------------------------ setup
     def _load_history(self) -> None:
@@ -238,22 +253,33 @@ class App:
         self.files = list_project_files(self.root, max_files=400)
         self.sidebar_index = max(0, min(self.sidebar_index, len(self.files) - 1))
 
-    def _refresh_banner(self) -> None:
-        self.chat = [e for e in self.chat if e["kind"] != "banner"]
-        lines = banner_mod.get_banner(self.width, str(self.cfg.get("banner", "auto")))
-        if lines:
-            self.chat.insert(0, {"kind": "banner", "lines": lines})
-
     def _is_configured(self) -> bool:
         return provider_has_key(self.cfg, str(self.cfg.get("provider", "openai")))
+
+    def _go(self, screen: str) -> None:
+        if screen != self.screen:
+            self.prev_screen_name = self.screen
+        self.screen = screen
+        self.focus = "input"
+        self.overlay = None
+        self.form = None
+        self.input_placeholder = {
+            "home": 'Ask anything…  "Fix a TODO in the codebase"',
+            "chat": ("Describe what to plan…" if self.agent.agent_mode == "plan"
+                     else "Message Codero…"),
+        }.get(screen, "")
+        self.dirty = True
+
+    def _back(self) -> None:
+        target = self.prev_screen_name if self.prev_screen_name != self.screen else "home"
+        self._go(target)
 
     # ------------------------------------------------------------ chat
     def _append_chat(self, entry: dict) -> None:
         self.chat.append(entry)
         cap = int(self.cfg.get_path("ui.chat_history_cap", 0) or 0)
         if cap > 0 and len(self.chat) > cap:  # 0 = unlimited
-            self.chat = [e for e in self.chat if e["kind"] == "banner"] + \
-                        [e for e in self.chat if e["kind"] != "banner"][-cap:]
+            self.chat = [e for e in self.chat if e["kind"] != "banner"][-cap:]
         self.chat_scroll = 0
 
     def _finalize_streaming(self) -> None:
@@ -283,7 +309,6 @@ class App:
             self._append_chat(entry)
             self.tool_text = f"{ev['name']}({json.dumps(ev['arguments'])})"
             self.tool_scroll = 0
-            self.show_tool_pane = True
         elif kind == "tool_result":
             self.tool_text = f"{ev['name']}({json.dumps(ev['arguments'])})\n\n{ev['result']}"
             self.tool_scroll = 0
@@ -305,6 +330,13 @@ class App:
             self._finalize_streaming()
             self.busy = False
             self._autosave()
+        elif kind == "agent_mode":
+            self.input_placeholder = ("Describe what to plan…" if ev["mode"] == "plan"
+                                      else "Message Codero…")
+        elif kind == "compact_done":
+            self.busy = False
+            self._append_chat({"kind": "system",
+                               "text": f"session compacted ({ev.get('messages', 0)} messages → summary)"})
         self.dirty = True
 
     def _autosave(self) -> None:
@@ -317,6 +349,56 @@ class App:
                          {"id": self.session_id, "model": getattr(self.provider, "model", "")})
         except OSError:
             pass
+
+    # --------------------------------------------------------- sessions
+    def _new_session(self) -> None:
+        self.agent.history = self.agent.history[:1]
+        self.agent.turns = 0
+        self.agent.tool_ctx.undo_stack.clear()
+        self.agent.refresh_system_prompt()
+        self.session_id = new_session_id()
+        self.chat = []
+        self.streaming = None
+        self.busy = False
+        self.chat_scroll = 0
+
+    def _resume_session(self, session_id: str) -> None:
+        try:
+            data = load_session(self.cfg, session_id)
+        except (FileNotFoundError, OSError, KeyError, json.JSONDecodeError) as exc:
+            self._append_chat({"kind": "error", "text": f"resume failed: {exc}"})
+            return
+        self.agent.history = data["history"]
+        self.session_id = data["id"]
+        self.chat = []
+        self._append_chat({"kind": "system",
+                           "text": f"resumed session {data['id']} ({len(data['history'])} messages)"})
+        self._go("chat")
+
+    def _delete_session(self, session_id: str) -> None:
+        if delete_session(self.cfg, session_id):
+            self._append_chat({"kind": "system", "text": f"deleted session {session_id}"})
+        else:
+            self._append_chat({"kind": "error", "text": f"could not delete session {session_id}"})
+        self.dirty = True
+
+    def _cycle_agent(self) -> None:
+        self.agent.set_mode("plan" if self.agent.agent_mode == "build" else "build")
+        self._append_chat({"kind": "system",
+                           "text": f"agent: {self.agent.agent_mode} ({'read-only' if self.agent.agent_mode == 'plan' else 'full tools'})"})
+        self.dirty = True
+
+    def _compact(self) -> None:
+        if self.busy:
+            return
+        self.busy = True
+        threading.Thread(target=self._compact_thread, daemon=True).start()
+
+    def _compact_thread(self) -> None:
+        try:
+            self.agent.compact()
+        except Exception as exc:  # pragma: no cover - defensive
+            self.events.put({"type": "error", "text": f"compact crashed: {exc}"})
 
     # --------------------------------------------------------- actions
     def action_for(self, key_name: str) -> str | None:
@@ -342,13 +424,28 @@ class App:
         self.input_text, self.input_cursor = "", 0
         self._hist_index = None
         if not text:
+            if self.screen == "home":
+                self._new_session()
+                self._go("chat")
             return
         self.input_history.append(text)
         self._save_history_line(text)
         if text.startswith("/"):
+            cmd = text[1:].split(maxsplit=1)[0].lower()
+            # Navigation commands open their page; everything else runs in
+            # chat so its output is visible.
+            if self.screen == "home" and cmd not in (
+                    "help", "h", "?", "providers", "connect", "provider",
+                    "models", "theme", "themes", "settings", "sessions",
+                    "history", "home", "quit", "exit", "new", "add-provider"):
+                self._new_session()
+                self._go("chat")
             self._run_slash(text)
             self.dirty = True
             return
+        if self.screen == "home":
+            self._new_session()
+            self._go("chat")
         if self.busy:
             self._append_chat({"kind": "system", "text": "busy — wait for the current turn, or press Ctrl+C to interrupt"})
             self.dirty = True
@@ -356,9 +453,9 @@ class App:
         if not self._is_configured():
             self._append_chat({
                 "kind": "system",
-                "text": "No API key configured. Set CODERO_API_KEY (or OPENAI_API_KEY), "
-                        "or run a local model: `codero --provider ollama --model qwen2.5-coder:7b`, "
-                        "or try the key-free demo: `codero --demo`.",
+                "text": "No API key configured. Open the provider manager with Ctrl+O "
+                        "(or /providers) and connect a provider — or run a local "
+                        "model, or try `codero --demo`.",
             })
             self.dirty = True
             return
@@ -381,14 +478,36 @@ class App:
         arg = parts[1].strip() if len(parts) > 1 else ""
         if cmd in ("quit", "exit"):
             self.running = False
+        elif cmd == "home":
+            self._go("home")
+        elif cmd == "new":
+            self._new_session()
+            self._go("chat")
         elif cmd == "clear":
-            self.chat = [e for e in self.chat if e["kind"] == "banner"]
+            self.chat = []
             self.chat_scroll = 0
-        elif cmd == "theme":
+        elif cmd in ("providers", "connect", "provider"):
+            if arg:
+                self._activate_provider(arg)
+            else:
+                self.provider_index = 0
+                self._go("providers")
+        elif cmd in ("models", "model"):
+            if cmd == "model" and arg:
+                self._set_model(arg)
+            else:
+                self.model_index = 0
+                self._go("models")
+        elif cmd == "add-provider":
+            self._open_provider_form()
+        elif cmd in ("themes", "theme"):
             if arg and arg in available_theme_names(self.cfg.theme_dirs()):
                 self._set_theme(arg)
+            elif arg:
+                self._append_chat({"kind": "error", "text": f"unknown theme {arg!r}"})
             else:
-                self._cycle_theme()
+                self.theme_index = 0
+                self._go("themes")
         elif cmd == "layout":
             if arg:
                 self.cfg["layout"] = arg
@@ -397,26 +516,14 @@ class App:
                 self._append_chat({"kind": "system", "text": f"layout: {arg}"})
             else:
                 self._cycle_layout()
-        elif cmd in ("providers", "connect"):
-            if arg:
-                self._activate_provider(arg)
-            else:
-                self.overlay = {"type": "providers"}
-                self.provider_index = 0
-        elif cmd == "provider":
-            if arg:
-                self._activate_provider(arg)
-            else:
-                self.overlay = {"type": "providers"}
-                self.provider_index = 0
-        elif cmd in ("models", "model"):
-            if cmd == "model" and arg:
-                self._set_model(arg)
-            else:
-                self.overlay = {"type": "models"}
-                self.model_index = 0
-        elif cmd == "add-provider":
-            self._open_provider_form()
+        elif cmd == "settings":
+            self._go("settings")
+        elif cmd == "sessions":
+            self.session_index = 0
+            self._go("sessions")
+        elif cmd == "help":
+            self.help_scroll = 0
+            self._go("help")
         elif cmd == "permission":
             if arg in ("yolo", "confirm", "strict"):
                 self.cfg["permission"] = arg
@@ -428,7 +535,12 @@ class App:
             if arg in ("auto", "big", "small", "tiny", "off"):
                 self.cfg["banner"] = arg
                 save_user_patch({"banner": arg})
-                self._refresh_banner()
+        elif cmd in ("agent", "build", "plan"):
+            self.agent.set_mode("plan" if cmd == "plan" else "build")
+            self._append_chat({"kind": "system",
+                               "text": f"agent: {self.agent.agent_mode} ({'read-only' if self.agent.agent_mode == 'plan' else 'full tools'})"})
+        elif cmd == "compact":
+            self._compact()
         elif cmd == "undo":
             self._append_chat({"kind": "system", "text": self.agent.undo()})
         elif cmd == "diff":
@@ -436,7 +548,6 @@ class App:
             self._append_chat({"kind": "system", "text": f"git diff --stat:\n{result}"})
         elif cmd == "files":
             self.show_sidebar = not self.show_sidebar
-            self.cfg["layout"] = "sidebar" if self.show_sidebar else "chat"
             self._refresh_files()
         elif cmd == "tools":
             self._append_chat({"kind": "system",
@@ -444,58 +555,39 @@ class App:
         elif cmd == "init":
             target = self.root / "AGENTS.md"
             if target.is_file() and arg != "force":
-                self._append_chat({"kind": "system", "text": "AGENTS.md already exists (use /init force to overwrite, or /edit-agents to edit)"})
+                self._append_chat({"kind": "system", "text": "AGENTS.md already exists (use /init force to overwrite, or /editor to edit)"})
             else:
                 target.write_text(AGENTS_TEMPLATE, encoding="utf-8")
                 self.agent.refresh_system_prompt()
-                self._append_chat({"kind": "system", "text": "created AGENTS.md — fill it in to teach the agent your project (edit with /edit-agents)"})
-        elif cmd == "agents":
-            loaded = load_instruction_files(self.root, self.cfg)
-            self.agent.refresh_system_prompt()
-            if not loaded:
-                self._append_chat({"kind": "system", "text": "no instruction files found — /init creates an AGENTS.md template"})
+                self._append_chat({"kind": "system", "text": "created AGENTS.md — fill it in to teach the agent your project (edit with /editor)"})
+        elif cmd in ("agents", "editor"):
+            if cmd == "agents":
+                loaded = load_instruction_files(self.root, self.cfg)
+                self.agent.refresh_system_prompt()
+                if not loaded:
+                    self._append_chat({"kind": "system", "text": "no instruction files found — /init creates an AGENTS.md template"})
+                else:
+                    self._append_chat({"kind": "system", "text": "instruction files loaded into the system prompt:\n"
+                                       + "\n".join(f"  • {name} ({len(content)} chars)" for name, content in loaded)})
             else:
-                self._append_chat({"kind": "system", "text": "instruction files loaded into the system prompt:\n"
-                                   + "\n".join(f"  • {name} ({len(content)} chars)" for name, content in loaded)})
-        elif cmd in ("edit-agents", "edit-agent"):
-            self._edit_agents_file()
-        elif cmd == "new":
-            self.agent.history = self.agent.history[:1]
-            self.agent.turns = 0
-            self.agent.tool_ctx.undo_stack.clear()
-            self.session_id = new_session_id()
-            self.chat = [e for e in self.chat if e["kind"] == "banner"]
-            self._append_chat({"kind": "system", "text": "new session"})
+                self._edit_agents_file()
         elif cmd == "save":
             path = save_session(self.cfg, self.agent.history,
                                 {"id": self.session_id, "model": getattr(self.provider, "model", "")})
             self._append_chat({"kind": "system", "text": f"saved session {path}"})
         elif cmd == "load":
             if not arg:
-                self._append_chat({"kind": "system", "text": "usage: /load <session-id-prefix>"})
+                self._append_chat({"kind": "system", "text": "usage: /load <session-id-prefix>  (or open /sessions)"})
             else:
-                try:
-                    data = load_session(self.cfg, arg)
-                    self.agent.history = data["history"]
-                    self.session_id = data["id"]
-                    self.chat = [e for e in self.chat if e["kind"] == "banner"]
-                    self._append_chat({"kind": "system", "text": f"loaded session {data['id']} ({len(data['history'])} messages)"})
-                except (FileNotFoundError, OSError, KeyError, json.JSONDecodeError) as exc:
-                    self._append_chat({"kind": "error", "text": f"load failed: {exc}"})
+                self._resume_session(arg)
         elif cmd == "history":
-            sessions = list_sessions(self.cfg)
-            if not sessions:
-                self._append_chat({"kind": "system", "text": "no saved sessions yet"})
-            else:
-                self._append_chat({"kind": "system",
-                                   "text": "\n".join(f"{s['id']}  {s['saved_at']}  {s['messages']} messages" for s in sessions[:15])})
+            self.session_index = 0
+            self._go("sessions")
         elif cmd == "status":
             self._append_chat({"kind": "system", "text": self._status_text()})
         elif cmd == "config":
             self._append_chat({"kind": "system",
                                "text": f"user config: {user_config_path()}\n" + json.dumps(self.cfg, indent=1)[:3000]})
-        elif cmd in ("help", "h", "?"):
-            self.overlay = {"type": "help"}
         elif cmd == "version":
             self._append_chat({"kind": "system", "text": f"codero {__version__}"})
         else:
@@ -504,7 +596,7 @@ class App:
     def _status_text(self) -> str:
         pid = str(self.cfg.get("provider", "openai"))
         return (f"root: {self.root}\nprovider: {pid} ({type(self.provider).__name__})  model: {getattr(self.provider, 'model', '?')}\n"
-                f"api key: {'set' if provider_has_key(self.cfg, pid) else 'not set'}  permission: {self.cfg.get('permission')}\n"
+                f"agent: {self.agent.agent_mode}  api key: {'set' if provider_has_key(self.cfg, pid) else 'not set'}  permission: {self.cfg.get('permission')}\n"
                 f"theme: {self.theme.name}  layout: {self.cfg.get('layout')}  banner: {self.cfg.get('banner')}\n"
                 f"turns: {self.agent.turns}  tokens: in={self.agent.total_usage['input']} out={self.agent.total_usage['output']}  session: {self.session_id}")
 
@@ -539,7 +631,7 @@ class App:
         pid = str(provider_id).lower()
         defn = get_provider_def(self.cfg, pid)
         if not defn:
-            self._append_chat({"kind": "error", "text": f"unknown provider {pid!r} — open /providers to add a custom one"})
+            self._append_chat({"kind": "error", "text": f"unknown provider {pid!r} — open the provider manager (Ctrl+O) to add a custom one"})
             return
         model = defn.get("default_model") or getattr(self.provider, "model", "") or ""
         self.cfg["provider"] = pid
@@ -552,7 +644,7 @@ class App:
             return
         self.agent.provider = self.provider
         save_user_patch({"provider": pid, **({"model": model} if model else {})})
-        state = "ready" if provider_has_key(self.cfg, pid) else "no API key yet — set it with /providers or an env var"
+        state = "ready" if provider_has_key(self.cfg, pid) else "no API key yet — set it with Ctrl+O or an env var"
         self._append_chat({"kind": "system", "text": f"provider: {defn.get('label', pid)} ({pid}) · model: {getattr(self.provider, 'model', model)} · {state}"})
         self.dirty = True
 
@@ -578,6 +670,7 @@ class App:
 
     def _open_provider_form(self) -> None:
         self.form = {
+            "kind": "provider",
             "title": " Add custom provider ",
             "fields": [
                 ("id", "id (lowercase, e.g. myapi)", ""),
@@ -597,8 +690,21 @@ class App:
 
     def _open_add_model_form(self) -> None:
         self.form = {
+            "kind": "model",
             "title": " Add model to current provider ",
             "fields": [("model", "model name", "")],
+            "values": {},
+            "index": 0,
+        }
+        self.overlay = {"type": "form"}
+        self.dirty = True
+
+    def _open_setting_form(self, key: str, label: str, default: str = "") -> None:
+        self.form = {
+            "kind": "setting",
+            "setting_key": key,
+            "title": f" Set {label} ",
+            "fields": [(key, label, default)],
             "values": {},
             "index": 0,
         }
@@ -612,7 +718,7 @@ class App:
             values[key] = str(form.get("values", {}).get(key, default)).strip()
         self.form = None
         self.overlay = None
-        if form.get("fields") and form["fields"][0][0] == "model":
+        if form.get("kind") == "model":
             self._set_model(values.get("model", ""))
             pid = str(self.cfg.get("provider", ""))
             defn = (self.cfg.get("providers") or {}).get(pid, {})
@@ -620,6 +726,22 @@ class App:
                 defn = {**defn, "models": [*defn.get("models", []), values["model"]]}
                 self.cfg["providers"][pid] = defn
                 save_user_patch({"providers": self.cfg["providers"]})
+            return
+        if form.get("kind") == "setting":
+            key = form.get("setting_key", "")
+            if key == "temperature":
+                try:
+                    self.cfg.setdefault("agent", {})["temperature"] = float(values.get(key, ""))
+                except ValueError:
+                    self._append_chat({"kind": "error", "text": "temperature must be a number"})
+                    return
+            elif key == "editor":
+                self.cfg["editor"] = values.get(key, "") or "vi"
+            else:
+                self.cfg[key] = values.get(key, "")
+            save_user_patch({key: self.cfg[key]} if key != "temperature"
+                            else {"agent": {"temperature": self.cfg["agent"]["temperature"]}})
+            self._append_chat({"kind": "system", "text": f"{key}: {values.get(key, '')}"})
             return
         pid = values.get("id", "").lower()
         if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", pid or ""):
@@ -659,7 +781,6 @@ class App:
             target.write_text(AGENTS_TEMPLATE, encoding="utf-8")
         editor = self.cfg.get("editor") or "vi"
         if self._fd is not None:
-            # Leave raw mode + alt screen so the editor gets a real terminal.
             try:
                 import termios
                 if self._old_termios is not None:
@@ -673,7 +794,7 @@ class App:
             except OSError as exc:
                 print(f"codero: could not launch editor {editor!r}: {exc}")
             self.prev_screen = None
-            self._enter()  # re-enter raw mode + alt screen
+            self._enter()
         else:
             subprocess.run([editor, str(target)])
         self.agent.refresh_system_prompt()
@@ -742,52 +863,8 @@ class App:
             self.confirm.decision = approved
             self.confirm.event.set()
 
-    def handle_key(self, name: str, ch: str | None = None) -> None:
-        if self.overlay and self.overlay["type"] == "help":
-            if name in ("esc", "enter", "f1") or ch in ("q", "?"):
-                self.overlay = None
-            elif name == "down":
-                self.help_scroll += 1
-            elif name == "up":
-                self.help_scroll = max(0, self.help_scroll - 1)
-            self.dirty = True
-            return
-        if self.overlay and self.overlay["type"] == "palette":
-            self._handle_palette_key(name, ch)
-            return
-        if self.overlay and self.overlay["type"] == "providers":
-            self._handle_providers_key(name, ch)
-            return
-        if self.overlay and self.overlay["type"] == "models":
-            self._handle_models_key(name, ch)
-            return
-        if self.overlay and self.overlay["type"] == "form":
-            self._handle_form_key(name, ch)
-            return
-        if self.confirm:
-            if ch in ("y", "Y"):
-                self._answer_confirm(True)
-            elif ch in ("n", "N") or name in ("esc",):
-                self._answer_confirm(False)
-            elif name in ("ctrl-c", "ctrl-d"):
-                self._answer_confirm(False)
-            self.dirty = True
-            return
-
-        action = self.action_for(name)
-        if action in ("quit", "interrupt") or name == "ctrl-c":
-            if self.busy:
-                self.agent.interrupt.set()
-                self._append_chat({"kind": "system", "text": "interrupting…"})
-            elif self.input_text:
-                self.input_text, self.input_cursor = "", 0
-            else:
-                self.running = False
-            self.dirty = True
-            return
-        if name == "ctrl-d" and not self.busy and not self.input_text:
-            self.running = False
-            return
+    def _input_key(self, name: str, ch: str | None, action: str | None) -> None:
+        """Shared editing for the home and chat input boxes."""
         if action == "submit":
             self.do_submit()
             return
@@ -826,6 +903,81 @@ class App:
         if action == "history_next":
             self._history_nav(1)
             return
+        if name == "left":
+            self.input_cursor = max(0, self.input_cursor - 1)
+            self.dirty = True
+        elif name == "right":
+            self.input_cursor = min(len(self.input_text), self.input_cursor + 1)
+            self.dirty = True
+        elif name == "backspace":
+            self._backspace()
+        elif name == "delete":
+            self._delete_forward()
+        elif name == "up":
+            self._history_nav(-1)
+        elif name == "down":
+            self._history_nav(1)
+        elif name == "esc":
+            self.input_text, self.input_cursor = "", 0
+            self.dirty = True
+        elif ch:
+            self._insert_char(ch)
+
+    def handle_key(self, name: str, ch: str | None = None) -> None:
+        if self.overlay and self.overlay["type"] == "palette":
+            self._handle_palette_key(name, ch)
+            return
+        if self.overlay and self.overlay["type"] == "form":
+            self._handle_form_key(name, ch)
+            return
+        if self.confirm:
+            if ch in ("y", "Y"):
+                self._answer_confirm(True)
+            elif ch in ("n", "N") or name in ("esc",):
+                self._answer_confirm(False)
+            elif name in ("ctrl-c", "ctrl-d"):
+                self._answer_confirm(False)
+            self.dirty = True
+            return
+
+        action = self.action_for(name)
+        # Global: quit / interrupt.
+        if action in ("quit", "interrupt") or name == "ctrl-c":
+            if self.busy:
+                self.agent.interrupt.set()
+                self._append_chat({"kind": "system", "text": "interrupting…"})
+            elif self.input_text:
+                self.input_text, self.input_cursor = "", 0
+            else:
+                self.running = False
+            self.dirty = True
+            return
+        if name == "ctrl-d" and not self.busy and not self.input_text:
+            self.running = False
+            return
+        # Global: cycle agent (shift+tab) and quick page jumps.
+        if action == "cycle_agent" or name == "shift-tab":
+            if self.screen in ("home", "chat"):
+                self._cycle_agent()
+            self.dirty = True
+            return
+        if action == "providers":
+            self.provider_index = 0
+            self._go("providers")
+            return
+        if action == "models":
+            self.model_index = 0
+            self._go("models")
+            return
+        if action == "palette":
+            self.overlay = {"type": "palette"}
+            self.palette_query, self.palette_index = "", 0
+            self.dirty = True
+            return
+        if action == "help":
+            self.help_scroll = 0
+            self._go("help")
+            return
         if action == "scroll_up":
             self.chat_scroll += max(1, self.height // 3)
             self.dirty = True
@@ -834,6 +986,39 @@ class App:
             self.chat_scroll = max(0, self.chat_scroll - max(1, self.height // 3))
             self.dirty = True
             return
+
+        if self.screen == "home":
+            self._input_key(name, ch, action)
+            return
+        if self.screen == "chat":
+            self._chat_key(name, ch, action)
+            return
+        if self.screen == "providers":
+            self._handle_providers_key(name, ch)
+            return
+        if self.screen == "models":
+            self._handle_models_key(name, ch)
+            return
+        if self.screen == "settings":
+            self._handle_settings_key(name, ch)
+            return
+        if self.screen == "themes":
+            self._handle_themes_key(name, ch)
+            return
+        if self.screen == "sessions":
+            self._handle_sessions_key(name, ch)
+            return
+        if self.screen == "help":
+            if name in ("esc", "enter", "f1") or ch in ("q", "?"):
+                self._back()
+            elif name == "down":
+                self.help_scroll += 1
+            elif name == "up":
+                self.help_scroll = max(0, self.help_scroll - 1)
+            self.dirty = True
+            return
+
+    def _chat_key(self, name: str, ch: str | None, action: str | None) -> None:
         if action == "toggle_sidebar":
             self.show_sidebar = not self.show_sidebar
             self.dirty = True
@@ -846,96 +1031,23 @@ class App:
             self._cycle_theme()
             self.dirty = True
             return
-        if action == "palette":
-            self.overlay = {"type": "palette"}
-            self.palette_query, self.palette_index = "", 0
-            self.dirty = True
-            return
-        if action == "help":
-            self.overlay = {"type": "help"}
-            self.help_scroll = 0
-            self.dirty = True
-            return
-        if action == "providers":
-            self.overlay = {"type": "providers"}
-            self.provider_index = 0
-            self.dirty = True
-            return
-        if action == "models":
-            self.overlay = {"type": "models"}
-            self.model_index = 0
-            self.dirty = True
-            return
         if action == "focus_next":
             self._focus_next(True)
             return
-        if action == "focus_prev":
-            self._focus_next(False)
-            return
         if action == "clear_screen":
-            self.chat = [e for e in self.chat if e["kind"] == "banner"]
+            self.chat = []
             self.chat_scroll = 0
             self.dirty = True
             return
-
+        if name == "esc":
+            if self.focus != "input":
+                self.focus = "input"
+            else:
+                self._go("home")
+            self.dirty = True
+            return
         if self.focus == "input":
-            if action == "submit":
-                self.do_submit()
-                return
-            if action == "newline":
-                self._insert_char("\n")
-                return
-            if action == "clear_input":
-                self.input_text, self.input_cursor = "", 0
-                self.dirty = True
-                return
-            if action == "delete_word":
-                start = self.input_cursor
-                while start > 0 and self.input_text[start - 1] == " ":
-                    start -= 1
-                while start > 0 and self.input_text[start - 1] != " ":
-                    start -= 1
-                self.input_text = self.input_text[:start] + self.input_text[self.input_cursor:]
-                self.input_cursor = start
-                self.dirty = True
-                return
-            if action == "kill_line":
-                self.input_text = self.input_text[:self.input_cursor]
-                self.dirty = True
-                return
-            if action == "home":
-                self.input_cursor = 0
-                self.dirty = True
-                return
-            if action == "end":
-                self.input_cursor = len(self.input_text)
-                self.dirty = True
-                return
-            if action == "history_prev":
-                self._history_nav(-1)
-                return
-            if action == "history_next":
-                self._history_nav(1)
-                return
-            if name == "left":
-                self.input_cursor = max(0, self.input_cursor - 1)
-                self.dirty = True
-            elif name == "right":
-                self.input_cursor = min(len(self.input_text), self.input_cursor + 1)
-                self.dirty = True
-            elif name == "backspace":
-                self._backspace()
-            elif name == "delete":
-                self._delete_forward()
-            elif name == "up":
-                self._history_nav(-1)
-            elif name == "down":
-                self._history_nav(1)
-            elif name == "esc":
-                self.input_text, self.input_cursor = "", 0
-                self.dirty = True
-            elif ch:
-                self._insert_char(ch)
+            self._input_key(name, ch, action)
         elif self.focus == "chat":
             if name == "up":
                 self.chat_scroll += 1
@@ -990,17 +1102,16 @@ class App:
         self.tool_scroll = 0
         self.dirty = True
 
-    # ---------------------------------------------------------- palette
+    # ------------------------------------------------------ page handlers
     def _handle_providers_key(self, name: str, ch: str | None) -> None:
         items = self._provider_items()
         if name == "esc":
-            self.overlay = None
+            self._back()
         elif name == "down":
             self.provider_index = min(len(items) - 1, self.provider_index + 1) if items else 0
         elif name == "up":
             self.provider_index = max(0, self.provider_index - 1)
         elif name == "enter" and items:
-            self.overlay = None
             self._activate_provider(items[self.provider_index]["id"])
         elif ch == "a":
             self._open_provider_form()
@@ -1011,16 +1122,103 @@ class App:
     def _handle_models_key(self, name: str, ch: str | None) -> None:
         items = self._model_items()
         if name == "esc":
-            self.overlay = None
+            self._back()
         elif name == "down":
             self.model_index = min(len(items) - 1, self.model_index + 1) if items else 0
         elif name == "up":
             self.model_index = max(0, self.model_index - 1)
         elif name == "enter" and items:
-            self.overlay = None
             self._set_model(items[self.model_index])
         elif ch == "a":
             self._open_add_model_form()
+        self.dirty = True
+
+    def _handle_themes_key(self, name: str, ch: str | None) -> None:
+        names = available_theme_names(self.cfg.theme_dirs())
+        if name == "esc":
+            self._back()
+        elif name == "down":
+            self.theme_index = min(len(names) - 1, self.theme_index + 1) if names else 0
+        elif name == "up":
+            self.theme_index = max(0, self.theme_index - 1)
+        elif name == "enter" and names:
+            self._set_theme(names[self.theme_index])
+        self.dirty = True
+
+    def _settings_rows(self) -> list[tuple[str, str, str]]:
+        """(key, label, current value) for the settings page."""
+        defn = get_provider_def(self.cfg, str(self.cfg.get("provider", "openai"))) or {}
+        return [
+            ("provider", "Provider", defn.get("label", str(self.cfg.get("provider", "openai")))),
+            ("model", "Model", getattr(self.provider, "model", "")),
+            ("agent", "Agent", self.agent.agent_mode),
+            ("theme", "Theme", self.theme.name),
+            ("permission", "Permission", str(self.cfg.get("permission", "confirm"))),
+            ("banner", "Banner", str(self.cfg.get("banner", "auto"))),
+            ("temperature", "Temperature", str(self.cfg.get_path("agent.temperature", 0.2))),
+            ("editor", "Editor", str(self.cfg.get("editor", "vi"))),
+            ("layout", "Layout", str(self.cfg.get("layout", "chat"))),
+        ]
+
+    def _handle_settings_key(self, name: str, ch: str | None) -> None:
+        rows = self._settings_rows()
+        if name == "esc":
+            self._back()
+        elif name == "down":
+            self.settings_index = min(len(rows) - 1, self.settings_index + 1)
+        elif name == "up":
+            self.settings_index = max(0, self.settings_index - 1)
+        elif name == "enter" and rows:
+            key = rows[self.settings_index][0]
+            if key == "provider":
+                self.provider_index = 0
+                self._go("providers")
+            elif key == "model":
+                self.model_index = 0
+                self._go("models")
+            elif key == "theme":
+                self.theme_index = 0
+                self._go("themes")
+            elif key == "agent":
+                self._cycle_agent()
+            elif key == "permission":
+                order = ["confirm", "yolo", "strict"]
+                current = order.index(str(self.cfg.get("permission", "confirm"))) \
+                    if str(self.cfg.get("permission", "confirm")) in order else 0
+                nxt = order[(current + 1) % len(order)]
+                self.cfg["permission"] = nxt
+                save_user_patch({"permission": nxt})
+                self._append_chat({"kind": "system", "text": f"permission: {nxt}"})
+            elif key == "banner":
+                order = ["auto", "off"]
+                nxt = "off" if str(self.cfg.get("banner", "auto")) == "auto" else "auto"
+                self.cfg["banner"] = nxt
+                save_user_patch({"banner": nxt})
+            elif key == "layout":
+                self._cycle_layout()
+            elif key == "temperature":
+                self._open_setting_form("temperature", "Temperature",
+                                        str(self.cfg.get_path("agent.temperature", 0.2)))
+            elif key == "editor":
+                self._open_setting_form("editor", "Editor", str(self.cfg.get("editor", "vi")))
+        self.dirty = True
+
+    def _handle_sessions_key(self, name: str, ch: str | None) -> None:
+        sessions = list_sessions(self.cfg)
+        if name == "esc":
+            self._back()
+        elif name == "down":
+            self.session_index = min(len(sessions) - 1, self.session_index + 1) if sessions else 0
+        elif name == "up":
+            self.session_index = max(0, self.session_index - 1)
+        elif name == "enter" and sessions:
+            self._resume_session(sessions[self.session_index]["id"])
+        elif ch == "n":
+            self._new_session()
+            self._go("chat")
+        elif ch == "d" and sessions:
+            self._delete_session(sessions[self.session_index]["id"])
+            self.session_index = max(0, min(self.session_index, len(list_sessions(self.cfg)) - 1))
         self.dirty = True
 
     def _handle_form_key(self, name: str, ch: str | None) -> None:
@@ -1060,23 +1258,25 @@ class App:
             form["values"][current_key] = value + ch
             self.dirty = True
 
+    # ---------------------------------------------------------- palette
     def _palette_items(self) -> list[tuple[str, object]]:
         return [
-            ("Connect / switch provider", lambda: setattr(self, "overlay", {"type": "providers"})),
-            ("Switch model", lambda: setattr(self, "overlay", {"type": "models"})),
+            ("New chat", lambda: (self._new_session(), self._go("chat"))),
+            ("Connect / switch provider", lambda: self._go("providers")),
+            ("Switch model", lambda: self._go("models")),
             ("Add custom provider", self._open_provider_form),
+            ("Settings", lambda: self._go("settings")),
+            ("Sessions", lambda: self._go("sessions")),
+            ("Themes", lambda: self._go("themes")),
             ("Edit AGENTS.md", self._edit_agents_file),
             ("View AGENTS.md", lambda: self._run_slash("/agents")),
-            ("Cycle theme", self._cycle_theme),
-            ("Cycle layout", self._cycle_layout),
-            ("Toggle sidebar", lambda: setattr(self, "show_sidebar", not self.show_sidebar)),
-            ("Toggle tool pane", lambda: setattr(self, "show_tool_pane", not self.show_tool_pane)),
-            ("New session", lambda: self._run_slash("/new")),
+            ("Cycle agent (Build/Plan)", self._cycle_agent),
+            ("Compact session", self._compact),
             ("Undo last edit", lambda: self._run_slash("/undo")),
             ("Show git diff", lambda: self._run_slash("/diff")),
             ("Status", lambda: self._run_slash("/status")),
-            ("Help", lambda: setattr(self, "overlay", {"type": "help"})),
-            ("Clear chat", lambda: self._run_slash("/clear")),
+            ("Help", lambda: self._go("help")),
+            ("Home", lambda: self._go("home")),
             ("Quit", lambda: setattr(self, "running", False)),
         ]
 
@@ -1118,17 +1318,32 @@ class App:
             self.dirty = True
             return
         if kind == "press" and ev["button"] == 0:
+            if self.screen == "home":
+                for zx, zy, zw, zh, action in self.home_zones:
+                    if zx <= x < zx + zw and zy <= y < zy + zh:
+                        self._run_slash(action)
+                        self.dirty = True
+                        return
+                if self._in_region("input", x, y):
+                    self.focus = "input"
+                    self.dirty = True
+                return
             for zx, zy, zw, zh, action in self.click_zones:
                 if zx <= x < zx + zw and zy <= y < zy + zh:
-                    if action == "theme":
+                    if action == "home":
+                        self._go("home")
+                    elif action == "theme":
                         self._cycle_theme()
                     elif action == "help":
-                        self.overlay = {"type": "help"}
+                        self._go("help")
                     elif action == "clear":
                         self._run_slash("/clear")
                     self.dirty = True
                     return
             sidebar = self.regions.get("sidebar")
+            if sidebar and x == sidebar[0] + sidebar[2] - 1 and 0 < y < self.height - 1:
+                self._dragging_divider = True
+                return
             if sidebar and self._in_region("sidebar", x, y):
                 self.focus = "sidebar"
                 row = y - sidebar[1] - 1
@@ -1169,7 +1384,6 @@ class App:
         w, h = self.width, self.height
         layout = self._effective_layout()
         cfg_height = int(self.cfg.get_path("ui.input_height", 3))
-        # Grow the input box when the draft wraps.
         inner_width = max(4, w - 4)
         wrapped = max(1, len(wrap_text(self.input_text or " ", inner_width, indent="  ")))
         input_h = max(cfg_height, min(wrapped + 2, max(3, h // 3)))
@@ -1181,7 +1395,7 @@ class App:
         }
         if status_h:
             regions["status"] = (0, h - 1, w, 1)
-        body_h = h - body_top - input_h - status_h
+        body_h = max(1, h - body_top - input_h - status_h)
         show_tool = self.show_tool_pane and bool(self.tool_text)
         if layout == "sidebar" and self.show_sidebar and w >= 32:
             side_w = max(16, min(int(self.cfg.get_path("ui.sidebar_width", 28)), w - 24))
@@ -1208,6 +1422,43 @@ class App:
             return
         self._last_render = now
         self.dirty = False
+        if self.screen == "home":
+            screen = self._render_home_lines()
+        elif self.screen == "chat":
+            screen = self._render_chat_screen()
+        else:
+            screen = self._render_page_lines(self.screen)
+        if self.overlay and self.overlay["type"] == "palette":
+            self._paint_palette(screen)
+        if self.overlay and self.overlay["type"] == "form":
+            self._paint_form(screen)
+        if self.confirm:
+            self._paint_confirm(screen)
+        if self.prev_screen is None or len(self.prev_screen) != self.height:
+            out = ["\x1b[H\x1b[2J"]
+        else:
+            out = []
+        for i, line in enumerate(screen):
+            if self.prev_screen is None or len(self.prev_screen) != self.height or self.prev_screen[i] != line:
+                out.append(f"\x1b[{i + 1};1H{line}\x1b[K")
+        self.prev_screen = screen
+        if self._cursor_xy and self.focus == "input" and not self.overlay and not self.confirm \
+                and self.screen in ("home", "chat"):
+            out.append(f"\x1b[{self._cursor_xy[1] + 1};{self._cursor_xy[0] + 1}H")
+            out.append(SHOW_CURSOR)
+        else:
+            out.append(HIDE_CURSOR)
+        try:
+            sys.stdout.write("".join(out))
+            sys.stdout.flush()
+        except (BrokenPipeError, OSError):
+            self.running = False
+
+    def _pad(self, text: str, width: int) -> str:
+        missing = width - display_width(text)
+        return text + (" " * missing if missing > 0 else "")
+
+    def _render_chat_screen(self) -> list[str]:
         self.regions = self._layout()
         self.click_zones = []
         chat_lines = self._render_chat_lines()
@@ -1215,12 +1466,10 @@ class App:
         sidebar_lines = self._render_sidebar_lines() if "sidebar" in self.regions else []
         tool_lines = self._render_toolpane_lines() if "toolpane" in self.regions else []
         chat_h = self.regions["chat"][3]
-        # A tool pane is either docked on the right (same top as chat) or
-        # below the chat (spanning the chat column only, sidebar continues).
         tool_is_right = bool(tool_lines) and self.regions["toolpane"][1] == self.regions["chat"][1]
         body_h = self.regions["sidebar"][3] if "sidebar" in self.regions else (
             chat_h + len(tool_lines) if tool_lines and not tool_is_right else chat_h)
-        screen: list[str] = [self._render_header()]
+        screen: list[str] = [self._render_chat_header()]
         for i in range(body_h):
             chat_line = chat_lines[i] if i < len(chat_lines) else self._pad("", self.regions["chat"][2])
             if tool_is_right:
@@ -1238,53 +1487,19 @@ class App:
         screen.extend(input_lines)
         if "status" in self.regions:
             screen.append(self._render_status())
-        # Defensive: the screen must be exactly `height` rows.
-        screen = (screen + [""] * self.height)[: self.height]
-        if self.overlay:
-            self._paint_overlay(screen)
-        elif self.confirm:
-            self._paint_confirm(screen)
-        # Diff against previous frame: only rewrite changed rows.
-        if self.prev_screen is None or len(self.prev_screen) != self.height:
-            out = ["\x1b[H\x1b[2J"]
-        else:
-            out = []
-        for i, line in enumerate(screen):
-            if self.prev_screen is None or len(self.prev_screen) != self.height or self.prev_screen[i] != line:
-                out.append(f"\x1b[{i + 1};1H{line}\x1b[K")
-        self.prev_screen = screen
-        if self._cursor_xy and self.focus == "input" and not self.overlay and not self.confirm:
-            out.append(f"\x1b[{self._cursor_xy[1] + 1};{self._cursor_xy[0] + 1}H")
-            out.append(SHOW_CURSOR)
-        else:
-            out.append(HIDE_CURSOR)
-        try:
-            sys.stdout.write("".join(out))
-            sys.stdout.flush()
-        except (BrokenPipeError, OSError):
-            self.running = False
+        return (screen + [""] * self.height)[: self.height]
 
-    def _pad(self, text: str, width: int) -> str:
-        missing = width - display_width(text)
-        return text + (" " * missing if missing > 0 else "")
-
-    def _render_header(self) -> str:
+    def _render_chat_header(self) -> str:
         w = self.regions.get("header", (0, 0, self.width, 1))[2]
-        left = self.theme.paint("❖ CODERO", "header", bold=True)
-        left += self.theme.paint(f"  {getattr(self.provider, 'model', '?')}", "dim")
+        back = self.theme.paint("‹ home", "dim")
+        title = self.theme.paint("  CODERO", "header", bold=True)
+        agent_label = self.theme.paint(f"  {self.agent.agent_mode.capitalize()} agent", "primary", bold=True)
+        model = self.theme.paint(f"  {getattr(self.provider, 'model', '?')}", "dim")
+        left = back + title + agent_label + model
+        self.click_zones = [(0, 0, display_width("‹ home"), 1, "home")]
         if w >= 56:
-            chips = []
-            for label, action in (("theme", "theme"), ("help", "help"), ("clear", "clear")):
-                chips.append((label, action))
-            right_plain = "  ".join(f"[{label}]" for label, _ in chips)
-            # Record clickable zones (right-aligned).
-            cursor = w - display_width(right_plain)
-            for label, action in chips:
-                chip_w = display_width(f"[{label}]")
-                self.click_zones.append((cursor, 0, chip_w, 1, action))
-                cursor += chip_w + 2
-            right = "  ".join(self.theme.paint(f"[{label}]", "dim") for label, _ in chips)
-            gap = max(1, w - display_width(left) - display_width(right_plain) - 1)
+            right = self.theme.paint("  [help]", "dim")
+            gap = max(1, w - display_width(left) - display_width("  [help]") - 1)
             return self._pad(left + " " * gap + right, w)
         return self._pad(left, w)
 
@@ -1292,13 +1507,13 @@ class App:
         region = self.regions.get("status", (0, 0, self.width, 1))
         w = region[2]
         cwd = Path(self.root).name or str(self.root)
-        left = f" {cwd}  ·  focus: {self.focus}  ·  {self.theme.name} / {self.cfg.get('layout')}  ·  {self.cfg.get('permission')}"
+        left = f" {cwd}  ·  {self.agent.agent_mode}  ·  {self.theme.name}  ·  {self.cfg.get('permission')}"
         if self.busy:
             frame = self.theme.spinner[int(time.time() * 12) % len(self.theme.spinner)] if self.theme.spinner else "…"
             middle = self.theme.paint(f"{frame} working…", "warning", bold=True)
         else:
             middle = self.theme.paint("ready", "success")
-        right = f"turns {self.agent.turns}  tok {self.agent.total_usage['input']}+{self.agent.total_usage['output']} "
+        right = f"shift+tab agent  ·  ctrl+p commands  ·  turns {self.agent.turns} "
         gap = max(1, w - display_width(left) - display_width(middle) - display_width(right))
         return self._pad(self.theme.paint(left, "dim") + " " * gap + middle + self.theme.paint(right, "dim"), w)
 
@@ -1331,11 +1546,7 @@ class App:
         display: list[str] = []
         inner = max(8, w - 1)
         for entry in self.chat:
-            if entry["kind"] == "banner":
-                for line in entry.get("lines", []):
-                    display.append(self.theme.paint(self._pad(line, inner), "banner", bold=True))
-                display.append("")
-            elif entry["kind"] == "user":
+            if entry["kind"] == "user":
                 display.append(self.theme.paint(f"{self.theme.symbols['user']} you", "user", bold=True))
                 for line in wrap_text(entry["text"], inner, indent="  "):
                     display.append(self.theme.paint(line, "fg"))
@@ -1352,7 +1563,7 @@ class App:
                     for line in wrap_text(entry["result"], inner, indent="   ")[:5]:
                         display.append(self.theme.paint(line, "dim"))
                     if len(wrap_text(entry["result"], inner, indent="   ")) > 5:
-                        display.append(self.theme.paint("   … (full output in tool pane)", "dim"))
+                        display.append(self.theme.paint("   … (full output: ctrl+b tool pane)", "dim"))
                 display.append("")
             elif entry["kind"] == "error":
                 display.append(self.theme.paint(f"{self.theme.symbols['err']} {entry['text']}", "error"))
@@ -1392,8 +1603,7 @@ class App:
         inner_w = max(4, w - 2)
         prompt = self.theme.symbols["prompt"]
         text = self.input_text or ""
-        # Wrap while remembering cursor position.
-        visual: list[tuple[str, int]] = []  # (display line, char index at line start)
+        visual: list[tuple[str, int]] = []
         current, start = "", 0
         if text:
             for i, ch in enumerate(text):
@@ -1414,7 +1624,11 @@ class App:
         rows: list[str] = [self.theme.paint(chars["tl"] + chars["h"] * (w - 2) + chars["tr"], "border")]
         for vi, (line, _start) in enumerate(visual):
             prefix = f"{prompt} " if vi == 0 else "  "
-            content = self.theme.paint(prefix, "primary", bold=True) + line
+            if not text and vi == 0 and self.input_placeholder:
+                content = self.theme.paint(prefix, "primary", bold=True) + \
+                    self.theme.paint(self.input_placeholder, "dim", italic=True)
+            else:
+                content = self.theme.paint(prefix, "primary", bold=True) + line
             rows.append(self.theme.paint(chars["v"], "border") + self._pad(content, inner_w)
                         + self.theme.paint(chars["v"], "border"))
         while len(rows) < h - 1:
@@ -1422,6 +1636,174 @@ class App:
                         + self.theme.paint(chars["v"], "border"))
         rows.append(self.theme.paint(chars["bl"] + chars["h"] * (w - 2) + chars["br"], "border"))
         return rows
+
+    # ------------------------------------------------------------- home
+    def _home_commands(self) -> list[tuple[str, str, str, str]]:
+        """(command, description, key hint, slash action) — opencode style."""
+        return [
+            ("/help", "show help", "ctrl+h", "/help"),
+            ("/editor", "open editor AGENTS.md", "ctrl+e", "/editor"),
+            ("/init", "create/update AGENTS.md", "ctrl+i", "/init"),
+            ("/models", "list models", "ctrl+m", "/models"),
+            ("/providers", "connect a provider", "ctrl+o", "/providers"),
+            ("/sessions", "list sessions", "ctrl+l", "/sessions"),
+            ("/compact", "compact the session", "ctrl+c", "/compact"),
+            ("/settings", "open settings", "ctrl+,", "/settings"),
+            ("/new", "start a new chat", "enter", "/new"),
+        ]
+
+    def _render_home_lines(self) -> list[str]:
+        w, h = self.width, self.height
+        self.home_zones = []
+        self.regions = {"input": (0, max(2, h - 5), w, 3)}
+        rows: list[str] = [""] * h
+        art = banner_mod.get_banner(w, str(self.cfg.get("banner", "auto")))
+        if not art:
+            art = ["CODERO"]
+        # Centre the banner, then the command list, like opencode's splash.
+        # Budget: art + version + gap + commands + input(3) + info + footer.
+        needed = len(art) + 2 + len(self._home_commands()) + 5
+        top = max(0, (h - needed) // 2)
+        for i, line in enumerate(art):
+            pad_left = max(0, (w - display_width(line)) // 2)
+            rows[top + i] = " " * pad_left + self.theme.paint(line, "banner", bold=True)
+        rows[top + len(art)] = self._pad(
+            " " * max(0, (w - display_width(f"v{__version__}")) // 2) + f"v{__version__}", w)
+        cmd_y = top + len(art) + 2
+        for j, (command, description, hint, action) in enumerate(self._home_commands()):
+            if cmd_y + j >= h - 5:
+                break
+            left = f"  {command:<12} {description}"
+            line = self.theme.paint(left, "primary" if j % 2 == 0 else "fg")
+            if w >= 50:
+                line += self.theme.paint(f"{hint:>10}", "dim")
+            rows[cmd_y + j] = self._pad(line, w)
+            self.home_zones.append((0, cmd_y + j, w, 1, action))
+        # Input box.
+        input_lines = self._render_input_lines()
+        for i, line in enumerate(input_lines):
+            if self.regions["input"][1] + i < h:
+                rows[self.regions["input"][1] + i] = line
+        # Under the input box: agent · model · provider (opencode style).
+        defn = get_provider_def(self.cfg, str(self.cfg.get("provider", "openai"))) or {}
+        info = f"  {self.agent.agent_mode.capitalize()}  ·  {getattr(self.provider, 'model', '?')}  ·  {defn.get('label', self.cfg.get('provider', ''))}  ·  {self.cfg.get('permission')}"
+        rows[h - 2] = self._pad(info, w)
+        footer_left = "  enter send"
+        footer_right = "shift+tab agents   ctrl+p commands  "
+        gap = max(1, w - display_width(footer_left) - display_width(footer_right))
+        rows[h - 1] = self._pad(
+            self.theme.paint(footer_left, "dim") + " " * gap + self.theme.paint(footer_right, "dim"), w)
+        return [self._pad(row, w) for row in rows]
+
+    # -------------------------------------------------------------- pages
+    def _page_frame(self, title: str, body: list[str], hint: str) -> list[str]:
+        w, h = self.width, self.height
+        rows: list[str] = []
+        rows.append(self._pad(self.theme.paint(f"  {title}", "header", bold=True), w))
+        rows.append(self.theme.paint("  " + "─" * max(1, w - 4), "border"))
+        for line in body:
+            rows.append(self._pad(line, w))
+        while len(rows) < h - 1:
+            rows.append(self._pad("", w))
+        rows.append(self._pad(self.theme.paint(f"  {hint}", "dim"), w))
+        return rows[:h]
+
+    def _render_page_lines(self, screen: str) -> list[str]:
+        if screen == "providers":
+            items = self._provider_items()
+            active = str(self.cfg.get("provider", ""))
+            body = []
+            for i, defn in enumerate(items[:18]):
+                marker = "▸ " if i == self.provider_index else "  "
+                key_mark = self.theme.paint("●", "success") if provider_has_key(self.cfg, defn["id"]) else self.theme.paint("○", "warning")
+                custom = " (custom)" if defn["id"] in (self.cfg.get("providers") or {}) else ""
+                active_mark = " *active*" if defn["id"] == active else ""
+                body.append(f"  {marker}{key_mark} {defn.get('label', defn['id'])}{custom}{active_mark}")
+                body.append(f"      {defn.get('base_url') or '(no URL)'}  ·  {defn.get('type', 'openai')}  ·  {defn.get('default_model', '')}")
+            body += ["", "  ● = key set / local     ○ = no key yet (press 'a' or set an env var)"]
+            return self._page_frame("Providers — connect / switch (no CLI needed)",
+                                    body, "↑↓ navigate   enter connect   a add custom   d delete   esc back")
+        if screen == "models":
+            items = self._model_items()
+            body = []
+            for i, model in enumerate(items[:20]):
+                marker = "▸ " if i == self.model_index else "  "
+                current = " *current*" if model == getattr(self.provider, "model", "") else ""
+                body.append(f"  {marker}{model}{current}")
+            body += ["", f"  provider: {self.cfg.get('provider', '')} — any model name also works via /model <name>"]
+            return self._page_frame("Models", body, "↑↓ navigate   enter use model   a add model   esc back")
+        if screen == "themes":
+            names = available_theme_names(self.cfg.theme_dirs())
+            body = [f"  {'▸ ' if i == self.theme_index else '  '}{name}"
+                    + (" *current*" if name == self.theme.name else "") for i, name in enumerate(names[:20])]
+            return self._page_frame("Themes", body, "↑↓ navigate   enter apply   esc back")
+        if screen == "settings":
+            body = []
+            for i, (key, label, value) in enumerate(self._settings_rows()):
+                marker = "▸ " if i == self.settings_index else "  "
+                body.append(f"  {marker}{label:<14} {value}")
+            body += ["", "  Enter edits the highlighted setting. Providers, models and",
+                     "  themes open their own pages; the rest cycle or prompt."]
+            return self._page_frame("Settings", body, "↑↓ navigate   enter edit   esc back")
+        if screen == "sessions":
+            sessions = list_sessions(self.cfg)
+            if not sessions:
+                body = ["", "  No saved sessions yet.", "  Start a chat and it will appear here automatically."]
+            else:
+                body = []
+                for i, s in enumerate(sessions[:20]):
+                    marker = "▸ " if i == self.session_index else "  "
+                    body.append(f"  {marker}{s['id']}  {s['saved_at']}  {s['messages']} messages")
+            body += ["", "  Enter resumes a session. Sessions save automatically as you chat."]
+            return self._page_frame("Chat sessions (local)", body, "↑↓ navigate   enter resume   n new   d delete   esc back")
+        if screen == "help":
+            return self._page_frame("Help", self._help_body(), "↑↓ scroll   esc back")
+        return self._page_frame(screen, [], "esc back")
+
+    def _help_body(self) -> list[str]:
+        kb = self.cfg.get("keybindings", {})
+        def keys(action: str) -> str:
+            return ", ".join(kb.get(action, [])) or "—"
+        lines = [
+            "  Screens (separate pages — esc goes back)",
+            "    Home      splash + input — type and press enter to chat",
+            "    Chat      the conversation, with tool results inline",
+            "    Providers connect / add custom providers (no CLI needed)",
+            "    Models    pick a model for the active provider",
+            "    Settings  provider, model, agent, theme, permission…",
+            "    Sessions  resume or delete local chat sessions",
+            "    Themes    pick a colour theme",
+            "",
+            "  Agents — shift+tab cycles: Build (full tools) ⇄ Plan (read-only)",
+            "    Build edits files and runs commands; Plan only inspects and",
+            "    produces a numbered plan. /agent build | /agent plan.",
+            "",
+            "  Keys",
+            f"    {keys('submit'):24} submit message",
+            f"    {keys('newline'):24} insert newline",
+            f"    {keys('providers'):24} provider manager",
+            f"    {keys('models'):24} model picker",
+            f"    {keys('palette'):24} command palette",
+            f"    {keys('cycle_agent'):24} cycle agent (Build / Plan)",
+            f"    {keys('toggle_tool_pane'):24} tool output pane (in chat)",
+            f"    {keys('quit'):24} interrupt / quit",
+            "",
+            "  Mouse / touch",
+            "    tap a row on the home screen to open it",
+            "    scroll wheel scrolls chat; drag the sidebar divider to resize",
+            "",
+            "  Slash commands",
+            "    /help  /providers  /models  /settings  /sessions  /themes",
+            "    /new  /compact  /agent  /editor  /init  /agents",
+            "    /theme  /layout  /permission  /banner  /diff  /undo",
+            "    /save  /load <id>  /status  /config  /quit",
+            "",
+            "  AGENTS.md is the project's instruction file — customize it",
+            "  freely; Codero loads it into every conversation.",
+            "  All keybindings are remappable in ~/.config/codero/config.json",
+        ]
+        start = max(0, self.help_scroll)
+        return lines[start:start + max(4, self.height - 6)]
 
     # ---------------------------------------------------------- overlays
     def _overlay_box(self, screen: list[str], title: str, body: list[str], width: int) -> None:
@@ -1436,8 +1818,8 @@ class App:
                     + " " * max(0, inner - display_width(title) - 1)
                     + self.theme.paint(chars["v"], "border"))
         for line in body[:height - 3]:
-            rows.append(self.theme.paint(chars["v"], "border")
-                        + self._pad(line, inner, ) + self.theme.paint(chars["v"], "border"))
+            rows.append(self.theme.paint(chars["v"], "border") + self._pad(line, inner)
+                        + self.theme.paint(chars["v"], "border"))
         while len(rows) < height - 1:
             rows.append(self.theme.paint(chars["v"], "border") + " " * inner + self.theme.paint(chars["v"], "border"))
         rows.append(self.theme.paint(chars["bl"] + chars["h"] * inner + chars["br"], "border"))
@@ -1445,52 +1827,13 @@ class App:
             if y0 + i < self.height:
                 screen[y0 + i] = " " * x0 + row
 
-    def _paint_overlay(self, screen: list[str]) -> None:
-        if self.overlay["type"] == "help":
-            body = self._help_body()
-            self._overlay_box(screen, " Codero — help (F1 / Esc to close) ", body,
-                              min(72, self.width - 4))
-        elif self.overlay["type"] == "palette":
-            items = [item for item in self._palette_items()
-                     if self.palette_query.lower() in item[0].lower()]
-            body = [f"  > {self.palette_query}"] + [
-                f"  {'▸ ' if i == self.palette_index else '  '}{label}" for i, (label, _) in enumerate(items[:12])
-            ] or ["  (no matches)"]
-            self._overlay_box(screen, " Command palette ", body, min(48, self.width - 4))
-        elif self.overlay["type"] == "providers":
-            self._paint_providers(screen)
-        elif self.overlay["type"] == "models":
-            self._paint_models(screen)
-        elif self.overlay["type"] == "form":
-            self._paint_form(screen)
-
-    def _paint_providers(self, screen: list[str]) -> None:
-        items = self._provider_items()
-        active = str(self.cfg.get("provider", ""))
-        body = []
-        for i, defn in enumerate(items[:16]):
-            marker = "▸ " if i == self.provider_index else "  "
-            active_mark = " *active*" if defn["id"] == active else ""
-            key_mark = self.theme.paint("●", "success") if provider_has_key(self.cfg, defn["id"]) else self.theme.paint("○", "warning")
-            custom = " (custom)" if defn["id"] in (self.cfg.get("providers") or {}) else ""
-            body.append(f"  {marker}{key_mark} {defn.get('label', defn['id'])}{custom}{active_mark}")
-            body.append(f"      {defn.get('base_url') or '(no URL)'}  ·  {defn.get('type', 'openai')}")
-        body += ["", "  Enter: connect   a: add custom provider   d: delete custom   Esc: close",
-                 "  ● = key set / local    ○ = no key yet (add one with 'a' or an env var)"]
-        self._overlay_box(screen, " Providers — connect / switch (no CLI needed) ", body,
-                          min(72, self.width - 4))
-
-    def _paint_models(self, screen: list[str]) -> None:
-        items = self._model_items()
-        pid = str(self.cfg.get("provider", ""))
-        body = []
-        for i, model in enumerate(items[:16]):
-            marker = "▸ " if i == self.model_index else "  "
-            current = " *current*" if model == getattr(self.provider, "model", "") else ""
-            body.append(f"  {marker}{model}{current}")
-        body += ["", "  Enter: use model   a: add model   Esc: close",
-                 f"  provider: {pid} — or type /model <name> for any model"]
-        self._overlay_box(screen, " Models ", body, min(64, self.width - 4))
+    def _paint_palette(self, screen: list[str]) -> None:
+        items = [item for item in self._palette_items()
+                 if self.palette_query.lower() in item[0].lower()]
+        body = [f"  > {self.palette_query}"] + [
+            f"  {'▸ ' if i == self.palette_index else '  '}{label}" for i, (label, _) in enumerate(items[:14])
+        ] or ["  (no matches)"]
+        self._overlay_box(screen, " Command palette ", body, min(48, self.width - 4))
 
     def _paint_form(self, screen: list[str]) -> None:
         form = self.form or {}
@@ -1514,49 +1857,6 @@ class App:
             "  [y] allow once    [n] deny    (Ctrl+C also denies)",
         ]
         self._overlay_box(screen, " Confirm tool call ", body, min(60, self.width - 4))
-
-    def _help_body(self) -> list[str]:
-        kb = self.cfg.get("keybindings", {})
-        def keys(action: str) -> str:
-            return ", ".join(kb.get(action, [])) or "—"
-        lines = [
-            "  Chat & input",
-            f"    {keys('submit'):24} submit message",
-            f"    {keys('newline'):24} insert newline",
-            f"    {keys('history_prev'):24} previous message",
-            f"    {keys('clear_input'):24} clear input",
-            f"    {keys('delete_word'):24} delete word",
-            "  Panes & views",
-            f"    {keys('toggle_sidebar'):24} toggle file sidebar",
-            f"    {keys('toggle_tool_pane'):24} toggle tool output pane",
-            f"    {keys('focus_next'):24} cycle pane focus (Tab)",
-            f"    {keys('scroll_up'):24} scroll chat",
-            f"    {keys('palette'):24} command palette",
-            f"    {keys('cycle_theme'):24} next theme",
-            f"    {keys('providers'):24} provider manager",
-            f"    {keys('models'):24} model picker",
-            f"    {keys('help'):24} this help",
-            f"    {keys('quit'):24} interrupt / quit",
-            "",
-            "  Mouse / touch",
-            "    tap a file in the sidebar to select, double-tap to preview",
-            "    scroll wheel scrolls chat, sidebar and tool pane",
-            "    drag the sidebar divider to resize it",
-            "    tap [theme] / [help] / [clear] in the header",
-            "",
-            "  Slash commands",
-            "    /providers  /models  /model <name>  /add-provider",
-            "    /theme  /layout  /permission  /banner",
-            "    /agents  /edit-agents  /init  /diff  /undo",
-            "    /new  /save  /load <id>  /history  /status",
-            "    /files  /tools  /config  /help  /quit",
-            "  Providers live in the TUI: Ctrl+O connects, Ctrl+M picks a model.",
-            "  AGENTS.md is the project's instruction file — customize it freely.",
-            "",
-            "  All of the above is remappable in ~/.config/codero/config.json",
-        ]
-        start = max(0, self.help_scroll)
-        return lines[start:start + max(4, self.height - 8)]
 
     # --------------------------------------------------------- terminal
     def _enter(self) -> None:
@@ -1611,7 +1911,6 @@ class App:
         self._enter()
         try:
             while self.running:
-                # Drain agent events.
                 while True:
                     try:
                         self.handle_event(self.events.get_nowait())
@@ -1621,7 +1920,6 @@ class App:
                     self.resized = False
                     self.width, self.height = shutil.get_terminal_size((80, 24))
                     self.prev_screen = None
-                    self._refresh_banner()
                     self.dirty = True
                 if self._fd is not None and select.select([self._fd], [], [], 0.05)[0]:
                     try:

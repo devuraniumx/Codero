@@ -118,22 +118,53 @@ only guardrail is an opt-out destructive-command filter
 (`safety.block_destructive: true`). Caps exist in config if you ever
 want them — the agent itself never stops early.
 
-## The TUI
+## The TUI — separate screens, like opencode
 
-- **Chat + input + status bar** always; file **sidebar** and a docked
-  **tool-output pane** in the `sidebar` layout. Layouts: `sidebar`, `chat`,
-  `split`, `focus`. Below 60 columns Codero switches to a compact mobile
-  layout automatically.
-- **Touch / mouse:** tap files in the sidebar (double-tap to preview),
-  scroll wheel scrolls panes, drag the sidebar divider to resize it, tap
-  the `[theme] [help] [clear]` header chips.
-- **Slash commands:** `/theme`, `/layout`, `/model`, `/permission`,
-  `/banner`, `/new`, `/save`, `/load`, `/history`, `/status`, `/diff`,
-  `/undo`, `/init`, `/files`, `/tools`, `/config`, `/help`, `/quit`.
+Codero opens on a **home screen**: the CODERO banner, a short command
+list (`/help`, `/editor`, `/init`, `/models`, `/providers`, `/sessions`,
+`/compact`, `/settings`, `/new`), and an input box. Type and press
+`Enter` to start a chat. Every feature lives on its own page — press
+`Esc` to go back:
+
+| Screen | Open with | What it does |
+|---|---|---|
+| **Home** | startup / `Esc` / `/home` | splash + input, tap a command row |
+| **Chat** | type + `Enter` | conversation, tool results inline |
+| **Providers** | `Ctrl+O` / `/providers` | connect presets or add custom providers |
+| **Models** | `Ctrl+M` / `/models` | pick a model (`a` adds one) |
+| **Settings** | `/settings` | provider, model, agent, theme, permission, temperature, editor |
+| **Sessions** | `/sessions` | resume / delete local chat sessions |
+| **Themes** | `/themes` | pick a colour theme |
+| **Help** | `F1` / `/help` | keys, commands and screens |
+
+### Agents: Build and Plan
+
+`Shift+Tab` cycles the agent, like opencode:
+
+- **Build** — full tools: reads, edits, writes, runs commands.
+- **Plan** — read-only: inspects the codebase and produces a numbered
+  plan. No edits, no shell. Switch back to Build when you want it done.
+  (`/agent build` / `/agent plan` also work.)
+
+### Chat sessions & compaction
+
+Chats save automatically as local sessions (`~/.local/share/codero/sessions/`).
+`/sessions` resumes or deletes them; `/compact` summarises a long
+conversation into a short brief so sessions stay light. Tool output is
+shown inline in chat; press `Ctrl+B` for a docked tool-output pane, and
+`Ctrl+S` for the file sidebar in `sidebar` layout. Below 60 columns
+Codero switches to a compact mobile layout automatically.
+
+- **Touch / mouse:** tap a home-screen command row, scroll wheel scrolls,
+  drag the sidebar divider to resize it, tap `‹ home` in the chat header.
+- **Slash commands:** `/help`, `/providers`, `/models`, `/settings`,
+  `/sessions`, `/themes`, `/new`, `/compact`, `/agent`, `/editor`,
+  `/init`, `/agents`, `/theme`, `/layout`, `/permission`, `/banner`,
+  `/diff`, `/undo`, `/save`, `/load`, `/status`, `/config`, `/quit`.
 - **Command palette:** `Ctrl+P` — fuzzy launcher for actions.
-- **Keyboard:** `Enter` send, `Ctrl+J` newline, `Ctrl+↑/↓` history,
-  `Ctrl+S` sidebar, `Ctrl+T` theme, `Ctrl+B` tool pane, `Tab` cycle focus,
-  `Ctrl+C` interrupt / quit. **All remappable** in config.
+- **Keyboard:** `Enter` send, `Ctrl+J` newline, `Shift+Tab` cycle agent,
+  `Ctrl+O` providers, `Ctrl+M` models, `Ctrl+C` interrupt / quit.
+  **All remappable** in config.
 
 ## Configuration
 

@@ -104,6 +104,20 @@ def load_instruction_files(root: Path, cfg=None) -> list[tuple[str, str]]:
     return loaded
 
 
+MODE_SUFFIX = {
+    "build": "",
+    "plan": """
+
+PLAN MODE (read-only):
+- You may only inspect the codebase with read-only tools. Never edit,
+  write or delete files, and never run shell commands.
+- Inspect files, search, and check git status/diff to understand the task.
+- Produce a clear, numbered plan: what to change, in which files, in what
+  order, and how to verify it. Stop after presenting the plan.
+- Switch to Build mode (shift+tab) when the user wants you to do it.""",
+}
+
+
 def build_context(root: Path, cfg=None) -> str:
     parts = [f"working directory: {root}"]
     git = _git_context(root)
@@ -130,8 +144,9 @@ class Agent:
         self.provider = provider
         self.confirm_fn = confirm_fn
         self.on_event = on_event
+        self.agent_mode = "build"  # "build" (full tools) | "plan" (read-only)
         self.history: list[dict] = [
-            {"role": "system", "content": SYSTEM_TEMPLATE.format(context=build_context(self.root, cfg))},
+            {"role": "system", "content": self._system_content()},
         ]
         self.tool_ctx = ToolContext(
             root=self.root,
@@ -153,11 +168,22 @@ class Agent:
     def reset_interrupt(self) -> None:
         self.interrupt.clear()
 
+    def _system_content(self) -> str:
+        return SYSTEM_TEMPLATE.format(context=build_context(self.root, self.cfg)) \
+            + MODE_SUFFIX.get(self.agent_mode, "")
+
+    def set_mode(self, mode: str) -> None:
+        """Switch agent: 'build' (full tools) or 'plan' (read-only)."""
+        if mode not in MODE_SUFFIX or mode == self.agent_mode:
+            return
+        self.agent_mode = mode
+        self.refresh_system_prompt()
+        self.emit({"type": "agent_mode", "mode": mode})
+
     def refresh_system_prompt(self) -> None:
         """Rebuild the system prompt (e.g. after editing AGENTS.md)."""
         if self.history and self.history[0]["role"] == "system":
-            self.history[0]["content"] = SYSTEM_TEMPLATE.format(
-                context=build_context(self.root, self.cfg))
+            self.history[0]["content"] = self._system_content()
 
     def trim_history(self) -> None:
         """Drop oldest user turns (never orphaning a tool result) if over budget.
@@ -185,6 +211,48 @@ class Agent:
             return True
         return tool_name not in READ_TOOLS  # "confirm": writes and commands ask
 
+    def compact(self) -> None:
+        """Summarise the conversation into one message (opencode /compact).
+
+        Replaces history with [system, summary] so long sessions stay
+        light. Runs in the caller's thread; reports via events.
+        """
+        if len(self.history) <= 2:
+            self.emit({"type": "error", "text": "nothing to compact yet — have a conversation first"})
+            return
+        transcript = []
+        total = 0
+        for msg in self.history[1:]:
+            content = str(msg.get("content", ""))
+            if not content:
+                continue
+            if total > 60_000:
+                break
+            total += len(content)
+            label = {"user": "User", "assistant": "Codero", "tool": "Tool result"}.get(msg["role"], msg["role"])
+            transcript.append(f"{label}: {content[:4000]}")
+        if not transcript:
+            self.emit({"type": "error", "text": "nothing to compact yet"})
+            return
+        try:
+            response = self.provider.chat(
+                [{"role": "system", "content": "You compact AI coding-agent conversations. "
+                                                "Summarise the transcript concisely, preserving: the user's "
+                                                "goal, decisions made, files changed, open questions and "
+                                                "next steps. Write it as a brief the agent can act on."},
+                 {"role": "user", "content": "\n\n".join(transcript)}],
+                tools=[], on_token=None,
+                temperature=0.1, max_tokens=2048)
+        except Exception as exc:
+            self.emit({"type": "error", "text": f"compact failed: {exc}"})
+            return
+        if not response.text:
+            self.emit({"type": "error", "text": "compact returned no summary"})
+            return
+        self.history = [self.history[0],
+                        {"role": "user", "content": "[Compacted previous conversation]\n" + response.text}]
+        self.emit({"type": "compact_done", "messages": len(transcript)})
+
     def undo(self) -> str:
         if not self.tool_ctx.undo_stack:
             return "nothing to undo"
@@ -210,9 +278,13 @@ class Agent:
                 self.emit({"type": "error", "text": "Interrupted by user."})
                 return
             self.trim_history()
+            # Plan mode is read-only: only expose inspection tools.
+            schemas = get_tool_schemas()
+            if self.agent_mode == "plan":
+                schemas = [s for s in schemas if s["function"]["name"] in READ_TOOLS]
             try:
                 response = self.provider.chat(
-                    self.history, get_tool_schemas(),
+                    self.history, schemas,
                     on_token=lambda chunk: self.emit({"type": "token", "text": chunk}),
                     temperature=float(self.cfg.get_path("agent.temperature", 0.2)),
                     max_tokens=int(self.cfg.get_path("agent.max_tokens", 4096)),

@@ -246,6 +246,9 @@ class MockProvider:
         self.phase = 0
 
     def chat(self, messages, tools, on_token=None, **kwargs) -> Response:
+        if not tools:  # compaction / summarisation calls use no tools
+            return Response(text="Summary: the user asked Codero to explore the project; "
+                                 "the agent listed the project files and answered.")
         user_text = next((m.get("content", "") for m in reversed(messages)
                           if m["role"] == "user"), "")
         has_tool_result = any(m["role"] == "tool" for m in messages)
